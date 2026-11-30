@@ -106,7 +106,8 @@ def execute(args):
             for s in args.sources:
                 d['sources'].setdefault(s, {'timestamp': args.bootstrap, 'message_id': None, 'bootstrap': True})
             # One open run per digest: a new begin replaces an unfinished one, whose commit then fails.
-            d['run'] = {'run_id': run_id, 'cutoff': dt.datetime.now(dt.timezone.utc).isoformat()}
+            d['run'] = {'run_id': run_id, 'cutoff': dt.datetime.now(dt.timezone.utc).isoformat(),
+                        'sources': sorted(set(args.sources))}
             save(state)
             return {'digest': name, 'run_id': run_id, 'cutoff': d['run']['cutoff'],
                     'sources': {s: d['sources'][s] for s in args.sources}}
@@ -123,7 +124,8 @@ def execute(args):
         for source, entry in batch['sources'].items():
             if not isinstance(entry, dict): raise Fail('source entry must be an object: ' + source)
             old = d['sources'].get(source)
-            if old is None: raise Fail('source not begun: ' + source)
+            if old is None or source not in run.get('sources', []):
+                raise Fail('source not begun in this run: ' + source)
             if entry.get('expected') != old: raise Fail('stale cursor for ' + source)
             if entry.get('complete') is not True or entry.get('message_id') is None:
                 continue  # partial fetch or empty interval: the cursor stays

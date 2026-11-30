@@ -6,7 +6,7 @@ window. A run that was missed, failed or crashed leaves the cursors where they w
 next run reads that interval again.
 
 It is a ledger only. It ships one skill (`skills/digest-bookmarks/SKILL.md`) and one local
-script (`scripts/bookmarks.py`) with three commands: `show`, `begin` and `commit`. The script
+script (`skills/digest-bookmarks/scripts/bookmarks.py`) with three commands: `show`, `begin` and `commit`. The script
 sends nothing, starts no other program, has no network code, reads no keys and takes no file
 paths from its caller: `commit` reads its batch as JSON on stdin. Every command prints JSON;
 any error is `{"error": ...}` with a non-zero exit code.
@@ -21,7 +21,7 @@ any error is `{"error": ...}` with a non-zero exit code.
    cursors to the newest message each source's digest covered.
 
 The script checks mechanical invariants: the run is the open one for that digest and is
-committed once, the cutoff is the one `begin` froze, the expected cursors are current, IDs
+committed once, the cutoff is the one `begin` froze, every source in the batch was begun in that run, the expected cursors are current, IDs
 only advance, timestamps do not go back or past the cutoff. A partial fetch or an empty
 interval leaves its cursor. One run per digest is open at a time; a new `begin` replaces an
 unfinished one.

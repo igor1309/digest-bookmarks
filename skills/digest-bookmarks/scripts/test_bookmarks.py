@@ -12,7 +12,7 @@ assert 'subprocess' not in src and 'socket' not in src and 'urllib' not in src
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
     state = root/'data'/'plugin-data'/'digest-bookmarks'
-    env = dict(os.environ, ASSISTANT_DATA_DIR=str(root/'data'))
+    env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'ASSISTANT_DATA_DIR': str(root/'data')}  # nothing else
 
     def run(*args, stdin='', ok=True, err=None, data=None):
         e = env if data is None else dict(env, ASSISTANT_DATA_DIR=data)
@@ -51,6 +51,8 @@ with tempfile.TemporaryDirectory() as d:
                      (entry(b3, 'tg:1', 6, ts='2026-10-21T11:00:00'), 'timezone')]:
         commit('r3', {'cutoff': b3['cutoff'], 'sources': {'tg:1': bad}}, ok=False, err=why)
     commit('r3', {'cutoff': b3['cutoff'], 'sources': {'tg:9': {}}}, ok=False, err='not begun')
+    # a source known to the digest but not begun in this run cannot move
+    commit('r3', {'cutoff': b3['cutoff'], 'sources': {'tg:2': entry(b, 'tg:2', 9)}}, ok=False, err='not begun in this run')
     # empty interval keeps the cursor; same-second ids advance
     commit('r3', {'cutoff': b3['cutoff'], 'sources': {'tg:1': dict(entry(b3, 'tg:1', None))}})
     b4 = begin('r4', 'tg:1')
