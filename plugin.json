@@ -1,6 +1,6 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "digest-bookmarks",
-  "version": "3.0.3",
+  "version": "3.0.4",
   "description": "Persistent per-source digest cursors: a local ledger that moves each cursor only when the agent commits a delivered digest."
 }

@@ -62,12 +62,13 @@ point the script elsewhere.
 
 ## Remove
 
-Run from Iva's folder; `ASSISTANT_DATA_DIR` is Iva's data folder if it set one (the default is `data` there):
-
 ```bash
 iva plugin remove digest-bookmarks
-rm -rf "${ASSISTANT_DATA_DIR:-data}/plugin-data/digest-bookmarks"   # drops the cursors
 ```
+
+Iva keeps the plugin's data folder after removal. To drop the cursors too, delete
+`plugin-data/digest-bookmarks` inside the data folder that `iva plugin remove` names; that
+path follows Iva's own configuration, so take it from there rather than from your shell.
 
 ## Upgrade from 1.x or 2.x
 
