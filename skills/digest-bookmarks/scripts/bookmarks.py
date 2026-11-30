@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Transactional digest state. No network or Telegram writes."""
+"""Transactional digest state. Delivers only through Iva's own `iva post`; no network code of its own."""
 import argparse
 import contextlib
 import datetime as dt
 import fcntl
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -13,6 +14,8 @@ import tempfile
 DEFAULT = Path(os.environ.get('ASSISTANT_DATA_DIR', 'data')) / 'plugin-data' / 'digest-bookmarks'
 SAFE = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_')
 SAFE_CHAT = SAFE | set('@:.')
+MAX_REPORT_CHARS = 32768  # iva post's limit for one rich message
+POST_TIMEOUT = 120
 
 class Fail(Exception):
     pass
@@ -45,9 +48,21 @@ def atomic(path, obj):
         if os.path.exists(tmp): os.unlink(tmp)
 
 def private_dir(path):
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    """Create a folder 0700. Never changes the mode of a folder that already exists."""
+    for parent in reversed([path, *path.parents]):
+        if not parent.exists():
+            parent.mkdir(mode=0o700)
+            os.chmod(parent, 0o700)  # mkdir's mode is masked by umask
     return path
+
+def durable(path):
+    """fsync a file and its folder, so a pending record never points at data lost in a crash."""
+    fd = os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try: os.fsync(dfd)
+    finally: os.close(dfd)
 
 @contextlib.contextmanager
 def locked(root):
@@ -87,10 +102,14 @@ def authorized_chat(root, name):
     entry = conf.get('digests', {}).get(name) if isinstance(conf, dict) else None
     if not isinstance(entry, dict) or not entry.get('chat'):
         raise Fail('digest ' + name + ' is not configured by the owner in ' + str(root / 'digests.json'))
-    return safe_id(entry['chat'], 'configured chat', SAFE_CHAT)
+    chat = safe_id(str(entry['chat']), 'configured chat', SAFE_CHAT)
+    thread = entry.get('thread')
+    if thread is not None and (not str(thread).isdigit()):
+        raise Fail('configured thread must be a numeric forum topic id')
+    return chat, (str(thread) if thread is not None else None)
 
 def digest_of(state, root, name, chat=None, create=False):
-    allowed = authorized_chat(root, name)
+    allowed, thread = authorized_chat(root, name)
     if chat is not None and chat != allowed:
         raise Fail('chat ' + chat + ' is not authorized for digest ' + name)
     d = state['digests'].get(name)
@@ -99,15 +118,20 @@ def digest_of(state, root, name, chat=None, create=False):
         d = state['digests'][name] = {'sources': {}, 'pending': {}}
     d.setdefault('runs', {})
     d['chat'] = allowed
+    d['thread'] = thread
     return d
 
 def execute(args):
-    root = Path(args.state_dir)
+    root = Path(args.state_dir).absolute()
     with locked(root):
         path = root / 'bookmarks.json'
         state = load(root)
         if args.command == 'show':
-            return state if not args.digest else digest_of(state, root, safe_id(args.digest, 'digest'))
+            if args.digest: return digest_of(state, root, safe_id(args.digest, 'digest'))
+            conf = read_json(root / 'digests.json', {})
+            names = conf.get('digests', {}) if isinstance(conf, dict) else {}
+            return {'version': state['version'],
+                    'digests': {n: digest_of(state, root, n) for n in state['digests'] if n in names}}
         name = safe_id(args.digest, 'digest')
         if args.command == 'begin':
             chat = safe_id(args.chat, 'chat', SAFE_CHAT)
@@ -148,6 +172,8 @@ def execute(args):
             report = Path(str(batch.get('report', '')))
             if not report.is_absolute() or not inside(report, run_dir) or not report.is_file() or not report.stat().st_size:
                 raise Fail('durable nonempty report inside ' + str(run_dir) + ' required')
+            if len(report.read_text()) > MAX_REPORT_CHARS:
+                raise Fail('report longer than ' + str(MAX_REPORT_CHARS) + ' characters; iva post would refuse it')
             eligible = {}
             for source, entry in batch['sources'].items():
                 if not isinstance(entry, dict): raise Fail('source entry must be an object: ' + source)
@@ -171,39 +197,54 @@ def execute(args):
                 if old.get('message_id') is not None and mid <= old['message_id']:
                     raise Fail('message id must advance')
                 eligible[source] = dict(entry)
+            durable(report)
+            for entry in eligible.values(): durable(Path(entry['archive']))
             busy = {s for p in d['pending'].values() for s in p['sources']}
             if busy & set(eligible): raise Fail('resolve older pending report first')
             # Keep even an empty batch: its report may still need recovery.
             del d['runs'][run_id]
-            d['pending'][run_id] = {'report': str(report), 'chat': d['chat'],
+            d['pending'][run_id] = {'report': str(report), 'chat': d['chat'], 'thread': d['thread'], 'attempts': [],
                                     'cutoff': batch['cutoff'], 'sources': eligible}
             atomic(path, state)
             return {'staged': run_id, 'digest': name, 'sources': len(eligible)}
-        if args.command == 'commit':
+        if args.command == 'deliver':
             run_id = safe_id(args.run_id, 'run_id')
-            if not args.delivery_evidence.strip(): raise Fail('delivery evidence required')
             d = digest_of(state, root, name)
             if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
             batch = d['pending'][run_id]
-            if batch.get('chat') != d['chat']:
-                raise Fail('chat of this report is no longer authorized; drop it and re-run the digest')
-            if args.delivered_chat != batch['chat']:
-                raise Fail('delivered chat does not match the chat of this report')
-            if args.delivered_report != batch['report']:
-                raise Fail('delivered report does not match the report of this run')
+            if batch.get('chat') != d['chat'] or batch.get('thread') != d['thread']:
+                raise Fail('destination of this report is no longer the configured one; drop it and re-run the digest')
             for source, entry in batch['sources'].items():
                 if d['sources'].get(source) != entry.get('expected'):
                     raise Fail('stale pending cursor')
+            # Record the attempt first: if we crash mid-send, the next run sees it and re-sends (a duplicate, never a loss).
+            attempt = {'started': dt.datetime.now(dt.timezone.utc).isoformat()}
+            batch.setdefault('attempts', []).append(attempt)
+            atomic(path, state)
+            cmd = [os.environ.get('DIGEST_BOOKMARKS_IVA', 'iva'), 'post', '--md-file', batch['report'], '--chat', batch['chat']]
+            if batch['thread']: cmd += ['--thread-id', batch['thread']]
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, timeout=POST_TIMEOUT)
+                code, out = p.returncode, (p.stdout + p.stderr).strip()[-500:]
+            except subprocess.TimeoutExpired:
+                code, out = None, 'iva post timed out after ' + str(POST_TIMEOUT) + 's; delivery unknown'
+            except OSError as e:
+                code, out = None, 'could not run iva: ' + str(e)
+            attempt.update(finished=dt.datetime.now(dt.timezone.utc).isoformat(), exit=code, output=out)
+            if code != 0:
+                atomic(path, state)
+                raise Fail('delivery failed, report stays pending: ' + out)
+            evidence = {'via': 'iva post', 'chat': batch['chat'], 'thread': batch['thread'],
+                        'report': batch['report'], 'exit': 0, 'output': out, 'at': attempt['finished']}
             for source, entry in batch['sources'].items():
                 d['sources'][source] = {
                     'timestamp': entry['timestamp'], 'message_id': entry['message_id'],
-                    'report': batch['report'], 'archive': entry['archive'],
-                    'run_id': run_id, 'delivery_evidence': args.delivery_evidence}
+                    'report': batch['report'], 'archive': entry['archive'], 'run_id': run_id}
             history = private_dir(root / 'committed' / name)
-            atomic(history / (run_id + '.json'), dict(batch, delivery_evidence=args.delivery_evidence))
+            atomic(history / (run_id + '.json'), dict(batch, delivery=evidence))
             del d['pending'][run_id]
             atomic(path, state)
-            return {'committed': run_id, 'digest': name, 'sources': len(batch['sources'])}
+            return {'delivered': run_id, 'digest': name, 'chat': batch['chat'], 'sources': len(batch['sources'])}
         if args.command == 'drop':
             # Discard a pending report without advancing any cursor: its interval is read again.
             run_id = safe_id(args.run_id, 'run_id')
@@ -230,9 +271,7 @@ def main():
     b.add_argument('--run-id', required=True); b.add_argument('--bootstrap', required=True)
     b.add_argument('sources', nargs='+')
     s = sub.add_parser('stage'); s.add_argument('--digest', required=True); s.add_argument('batch')
-    c = sub.add_parser('commit'); c.add_argument('--digest', required=True); c.add_argument('run_id')
-    c.add_argument('--delivered-chat', required=True); c.add_argument('--delivered-report', required=True)
-    c.add_argument('--delivery-evidence', required=True)
+    dv = sub.add_parser('deliver'); dv.add_argument('--digest', required=True); dv.add_argument('run_id')
     dr = sub.add_parser('drop'); dr.add_argument('--digest', required=True); dr.add_argument('run_id')
     dr.add_argument('--reason', required=True)
     try:

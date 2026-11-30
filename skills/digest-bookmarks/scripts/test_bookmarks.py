@@ -9,8 +9,13 @@ script = Path(__file__).with_name('bookmarks.py')
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
     state = root / 'state'
+    # fake `iva`: logs its arguments, exits with the code in fake_exit
+    fake = root/'iva'; calls = root/'calls'; fake_exit = root/'fake_exit'; fake_exit.write_text('0')
+    fake.write_text('#!/bin/sh\necho "$@" >> ' + str(calls) + '\necho "Rich post sent to $5"\nexit $(cat ' + str(fake_exit) + ')\n')
+    fake.chmod(0o755)
+    env = dict(os.environ, DIGEST_BOOKMARKS_IVA=str(fake))
     def run(*args, ok=True, err=None, sd=None):
-        p = subprocess.run([sys.executable, str(script), '--state-dir', str(sd or state), *args], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, str(script), '--state-dir', str(sd or state), *args], capture_output=True, text=True, env=env)
         assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
         assert 'Traceback' not in p.stderr, p.stderr
         out = json.loads(p.stdout)
@@ -35,9 +40,8 @@ with tempfile.TemporaryDirectory() as d:
     def stage(batch, ok=True, err=None, digest='ai'):
         (root/'batch.json').write_text(json.dumps(batch))
         return run('stage', '--digest', digest, str(root/'batch.json'), ok=ok, err=err)
-    def commit(run_id, report, chat='tg:900', ok=True, err=None):
-        return run('commit', '--digest', 'ai', run_id, '--delivered-chat', chat, '--delivered-report', report,
-                   '--delivery-evidence', 'test-only fixture', ok=ok, err=err)
+    def deliver(run_id, report=None, ok=True, err=None, sd=None, digest='ai'):
+        return run('deliver', '--digest', digest, run_id, ok=ok, err=err, sd=sd)
     def show():
         return run('show', '--digest', 'ai')
 
@@ -48,7 +52,9 @@ with tempfile.TemporaryDirectory() as d:
     begin('t0', 'tg:1', digest='other', ok=False, err='not configured')
 
     b, rd, batch = prepared('test1', 'tg:1', 'tg:2')
-    assert oct(os.stat(rd).st_mode & 0o777) == '0o700' and oct(os.stat(state).st_mode & 0o777) == '0o700'
+    assert oct(os.stat(rd).st_mode & 0o777) == '0o700' and oct(os.stat(state/'runs').st_mode & 0o777) == '0o700'
+    assert oct(os.stat(state/'bookmarks.json').st_mode & 0o777) == '0o600'
+    assert Path(b['run_dir']).is_absolute()
     old = b['sources']['tg:1']
     batch['sources'] = {'tg:1': src(b, rd, 'tg:1', 5), 'tg:2': {'complete': False}}
     # cutoff must be the one begin froze; chat must be the configured one
@@ -65,11 +71,14 @@ with tempfile.TemporaryDirectory() as d:
     stage(dict(batch2, sources={'tg:1': src(b2, rd2, 'tg:1', 5)}), ok=False, err='resolve older pending')
     # report and archives must be inside this run's folder
     stage(dict(batch2, report=str(rd/'report.md')), ok=False, err='inside')
-    # delivery evidence must name this report and chat
-    commit('test1', str(rd/'report.md'), chat='tg:666', ok=False, err='chat')
-    commit('test1', str(rd/'other.md'), ok=False, err='report')
-    commit('nope', str(rd/'report.md'), ok=False, err='unknown run_id')
-    commit('test1', str(rd/'report.md'))
+    # delivery goes through iva post to the configured chat; a failed send keeps the report pending
+    deliver('nope', ok=False, err='unknown run_id')
+    fake_exit.write_text('1'); deliver('test1', ok=False, err='delivery failed')
+    s = show(); assert 'test1' in s['pending'] and s['sources']['tg:1'] == old
+    assert s['pending']['test1']['attempts'][-1]['exit'] == 1
+    fake_exit.write_text('0'); deliver('test1')
+    assert calls.read_text().splitlines()[-1] == 'post --md-file ' + str(rd/'report.md') + ' --chat tg:900'
+    assert json.loads((state/'committed'/'ai'/'test1.json').read_text())['delivery']['exit'] == 0
     s = show(); assert s['sources']['tg:1']['message_id'] == 5 and s['sources']['tg:2']['message_id'] is None
     assert not s['pending'] and (state/'committed'/'ai'/'test1.json').is_file()
     begin('test1', 'tg:1', ok=False, err='already used')
@@ -78,13 +87,15 @@ with tempfile.TemporaryDirectory() as d:
     b3, rd3, batch3 = prepared('empty', 'tg:2')
     stage(dict(batch3, sources={'tg:2': {'complete': False}}))
     assert 'empty' in begin('next', 'tg:1')['pending']
-    commit('empty', str(rd3/'report.md'))
+    deliver('empty', str(rd3/'report.md'))
 
     # owner moves the digest to another chat: the old report can't be committed, drop unblocks it
     b4, rd4, batch4 = prepared('moved', 'tg:1')
     stage(dict(batch4, sources={'tg:1': src(b4, rd4, 'tg:1', 6)}))
     conf('tg:901')
-    commit('moved', str(rd4/'report.md'), chat='tg:901', ok=False, err='no longer authorized')
+    n = len(calls.read_text().splitlines())
+    deliver('moved', ok=False, err='no longer the configured one')
+    assert len(calls.read_text().splitlines()) == n  # nothing sent to either chat
     run('drop', '--digest', 'ai', 'moved', '--reason', '', ok=False, err='reason')
     run('drop', '--digest', 'ai', 'moved', '--reason', 'chat changed by owner')
     s = show(); assert not s['pending'] and s['sources']['tg:1']['message_id'] == 5  # not advanced
@@ -99,7 +110,7 @@ with tempfile.TemporaryDirectory() as d:
     stage(dict(batch5, sources={'tg:1': src(b5, rd5, 'tg:1', 6, '2099-01-01T00:00:00+00:00')}), ok=False, err='cutoff')
     stage(dict(batch5, sources={'tg:1': src(b5, rd5, 'tg:1', 6, '2026-10-01T00:00:00+00:00')}), ok=False, err='regression')
     stage(dict(batch5, sources={'tg:1': src(b5, rd5, 'tg:1', 6)}))
-    commit('r', str(rd5/'report.md'))
+    deliver('r', str(rd5/'report.md'))
     assert show()['sources']['tg:1']['message_id'] == 6
 
     # missing report, report outside the run dir
@@ -121,14 +132,38 @@ with tempfile.TemporaryDirectory() as d:
     (bad/'bookmarks.json').write_text(json.dumps({'version': 2, 'digests': {'ai': {'sources': [], 'pending': {}}}}))
     begin('c', 'tg:1', sd=bad, ok=False)
 
+    # an existing folder's mode is never changed
+    own = root/'own'; own.mkdir(mode=0o755); os.chmod(own, 0o755); conf(sd=own)
+    begin('p1', 'tg:1', sd=own); assert oct(os.stat(own).st_mode & 0o777) == '0o755'
+    # relative state dir still yields an absolute run_dir
+    p = subprocess.run([sys.executable, str(script), '--state-dir', 'own', 'begin', '--digest', 'ai', '--chat', 'tg:900',
+        '--run-id', 'rel1', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1'], capture_output=True, text=True, cwd=root)
+    assert Path(json.loads(p.stdout)['run_dir']).is_absolute(), p.stdout
+    # show without --digest lists only configured digests
+    (own/'bookmarks.json').write_text(json.dumps(dict(json.loads((own/'bookmarks.json').read_text()),
+        digests=dict(json.loads((own/'bookmarks.json').read_text())['digests'], ghost={'sources': {}, 'pending': {}}))))
+    assert list(run('show', sd=own)['digests']) == ['ai']
+
+    # forum topic from the config is passed as --thread-id; oversized report refused at stage
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900', 'thread': 42}}}))
+    b7, rd7, batch7 = prepared('topic', 'tg:2')
+    (rd7/'big.md').write_text('x' * 32769)
+    stage(dict(batch7, report=str(rd7/'big.md')), ok=False, err='longer than')
+    stage(batch7); deliver('topic')
+    assert calls.read_text().splitlines()[-1].endswith('--chat tg:900 --thread-id 42')
+    conf()
+    # iva missing: JSON error, report stays pending
+    b8, rd8, batch8 = prepared('noiva', 'tg:2'); stage(batch8)
+    env['DIGEST_BOOKMARKS_IVA'] = str(root/'missing-iva'); deliver('noiva', ok=False, err='could not run iva')
+    env['DIGEST_BOOKMARKS_IVA'] = str(fake); assert 'noiva' in show()['pending']
+
     # 1.0.x state: cursors kept as digest "default"; an old pending report can be dropped, not crash
     v1 = root/'v1'; conf(sd=v1, name='default')
     (v1/'bookmarks.json').write_text(json.dumps({'version': 1, 'sources': {'tg:1': old},
         'pending': {'old1': {'report': '/x/report.md', 'cutoff': '2026-10-21T18:00:00+00:00', 'sources': {}}}}))
     s = run('show', '--digest', 'default', sd=v1); assert s['sources']['tg:1'] == old and 'old1' in s['pending']
-    run('commit', '--digest', 'default', 'old1', '--delivered-chat', 'tg:900', '--delivered-report', '/x/report.md',
-        '--delivery-evidence', 'x', sd=v1, ok=False, err='no longer authorized')
+    deliver('old1', sd=v1, digest='default', ok=False, err='no longer the configured one')
     run('drop', '--digest', 'default', 'old1', '--reason', 'pre-1.2 report', sd=v1)
 print('PASS: owner-configured chats, frozen cutoff, single-use run ids, drop after chat change, private run dirs, '
-      'delivery match, pending replay without sources, overlap, stale cursor, regression, cutoff, same-second IDs, '
+      'delivery only via iva post to the configured chat/topic, failed send stays pending, pending replay without sources, overlap, stale cursor, regression, cutoff, same-second IDs, '
       'report location, JSON errors incl. corrupt state, v1 migration with pending')
