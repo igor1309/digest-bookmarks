@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "digest-bookmarks",
+  "version": "1.0.1",
+  "description": "Persistent per-source digest cursors with durable reports and delivery-aware commits."
+}
