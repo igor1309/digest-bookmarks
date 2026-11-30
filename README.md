@@ -3,7 +3,7 @@
 An Iva plugin that keeps a persistent per-source cursor for recurring digests. Each digest has
 a name, a cursor per source, and one destination (a Telegram chat, optionally a forum topic)
 set by the owner. A run reads each source from where the last delivered digest stopped instead
-of a fixed calendar window, saves the finished report, sends it with Iva's own `iva post` to
+of a fixed calendar window, saves a private snapshot of the finished report, sends exactly that snapshot with Iva's own `iva post` to
 the configured destination, and advances cursors only when that send succeeds. A run that was
 missed, failed or crashed is picked up by the next one.
 
@@ -14,14 +14,25 @@ format is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks
 
 ## How delivery is verified
 
-`deliver` runs `iva post --md-file <report> --chat <chat> [--thread-id <topic>]` itself, with
-the chat and topic taken from the owner's `digests.json`, never from the conversation. `iva
+`deliver` runs `iva post --md-file <snapshot> --chat <chat> [--thread-id <topic>]` itself,
+with the chat and topic taken from the owner's `digests.json`, never from the conversation.
+The destination is fixed when a run begins; staging refuses if the owner changed it since.
+The snapshot is saved at staging with its SHA-256, and every retry sends those same bytes. `iva
 post` refuses any chat outside Iva's allowlist and exits non-zero when Telegram rejects the
 message. Only exit 0 advances the cursors; the command line, exit code and output are kept in
 `committed/<digest>/<run_id>.json`. Report content is never sent as a chat reply.
 
-The plugin reads no key: `iva post` uses the bot token Iva already has. Its only network
-traffic is that `iva post` call to api.telegram.org; the script has no network code.
+The script reads no key itself, but what it runs does:
+
+- `iva post` sends with Iva's Telegram bot token (`TELEGRAM_BOT_TOKEN`) and checks the chat
+  against `TELEGRAM_ALLOWED_USER_IDS` and `TELEGRAM_DIGEST_CHAT_ID`.
+- The script and `iva post` run in Iva's shell, which inherits every key in Iva's `.env`.
+  Iva's outbound gate uses those keys to redact secrets from the text before it leaves.
+- The text sent passes that gate and is recorded in Iva's Trace (`gate.outbound`), so excerpts
+  of every report stay in Iva's journal as well as in this plugin's folder.
+
+Its only network traffic is that `iva post` call to api.telegram.org; the script has no
+network code. It always runs Iva's own `iva` from `PATH`, with no override.
 
 ## What it does not do
 
@@ -67,14 +78,16 @@ discards it without moving cursors, so the next run reads that interval again.
 ## Data it keeps
 
 Everything is under `$ASSISTANT_DATA_DIR/plugin-data/digest-bookmarks/`
-(fallback `data/plugin-data/digest-bookmarks/`). Folders the script creates are 0700 and its
-files 0600; it never changes the mode of a folder that already exists.
+(fallback `data/plugin-data/digest-bookmarks/`). Permissions the script enforces: folders it
+creates are 0700; files it writes (`bookmarks.json`, report snapshots, `committed/` records)
+are 0600. It never changes the mode of a folder that already exists, nor of files the agent
+writes (`report.md`, archives); those are protected by their 0700 run folder.
 
 - `digests.json`: written by the owner, the destination per digest.
 - `bookmarks.json`: per digest, the cursors (timestamp and message id per source) and the
   pending reports with their delivery attempts.
-- `runs/<digest>/<run_id>/`: the report and the archive of fetched source messages for each
-  run. These hold copies of the source content.
+- `runs/<digest>/<run_id>/`: the report, its staged snapshot `.staged-report.md`, and the
+  archive of fetched source messages for each run. These hold copies of the source content.
 - `committed/<digest>/<run_id>.json`: each delivered run with the `iva post` result;
   `<run_id>.dropped.json` for a dropped one.
 
@@ -105,7 +118,7 @@ It runs only in a temporary directory and sends nothing: a stand-in replaces `iv
 
 ## Keys
 
-none
+TELEGRAM_BOT_TOKEN
 
 ## Network
 

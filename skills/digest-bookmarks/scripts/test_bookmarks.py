@@ -6,6 +6,8 @@ import tempfile
 from pathlib import Path
 
 script = Path(__file__).with_name('bookmarks.py')
+# production always runs Iva's own `iva` from PATH: no environment override of the command
+assert script.read_text().count('os.environ') == 1 and "['iva', 'post'" in script.read_text()
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
     state = root / 'state'
@@ -13,7 +15,7 @@ with tempfile.TemporaryDirectory() as d:
     fake = root/'iva'; calls = root/'calls'; fake_exit = root/'fake_exit'; fake_exit.write_text('0')
     fake.write_text('#!/bin/sh\necho "$@" >> ' + str(calls) + '\necho "Rich post sent to $5"\nexit $(cat ' + str(fake_exit) + ')\n')
     fake.chmod(0o755)
-    env = dict(os.environ, DIGEST_BOOKMARKS_IVA=str(fake))
+    env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
     def run(*args, ok=True, err=None, sd=None):
         p = subprocess.run([sys.executable, str(script), '--state-dir', str(sd or state), *args], capture_output=True, text=True, env=env)
         assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
@@ -61,23 +63,28 @@ with tempfile.TemporaryDirectory() as d:
     stage(dict(batch, cutoff='2099-01-01T00:00:00+00:00'), ok=False, err='frozen by begin')
     stage(dict(batch, chat='tg:666'), ok=False, err='chat')
     stage(dict(batch, run_id='never-begun'), ok=False, err='not begun')
+    # two runs begun before either staged: the second may not stage a source the first holds
+    b2, rd2, batch2 = prepared('overlap', 'tg:1')
     stage(batch)
+    stage(dict(batch2, sources={'tg:1': src(b2, rd2, 'tg:1', 5)}), ok=False, err='resolve older pending')
+    # report and archives must be inside this run's folder
+    stage(dict(batch2, report=str(rd/'report.md')), ok=False, err='inside')
+    # the staged snapshot is what gets sent: editing report.md afterwards changes nothing
+    (rd/'report.md').write_text('edited after stage')
     s = show(); assert s['sources']['tg:1'] == old and 'test1' in s['pending']
     stage(batch, ok=False, err='already pending')
     # run ids are single-use
     begin('test1', 'tg:1', ok=False, err='already used')
-    # a second run may not stage a source that is still pending
-    b2, rd2, batch2 = prepared('overlap', 'tg:1')
-    stage(dict(batch2, sources={'tg:1': src(b2, rd2, 'tg:1', 5)}), ok=False, err='resolve older pending')
-    # report and archives must be inside this run's folder
-    stage(dict(batch2, report=str(rd/'report.md')), ok=False, err='inside')
+    # while a report is pending, begin starts no run and only returns the pending ones
+    w = begin('waiting', 'tg:1'); assert w['run_dir'] is None and 'test1' in w['pending']
     # delivery goes through iva post to the configured chat; a failed send keeps the report pending
     deliver('nope', ok=False, err='unknown run_id')
     fake_exit.write_text('1'); deliver('test1', ok=False, err='delivery failed')
     s = show(); assert 'test1' in s['pending'] and s['sources']['tg:1'] == old
     assert s['pending']['test1']['attempts'][-1]['exit'] == 1
     fake_exit.write_text('0'); deliver('test1')
-    assert calls.read_text().splitlines()[-1] == 'post --md-file ' + str(rd/'report.md') + ' --chat tg:900'
+    assert calls.read_text().splitlines()[-1] == 'post --md-file ' + str(rd/'.staged-report.md') + ' --chat tg:900'
+    assert (rd/'.staged-report.md').read_text() == 'A durable digest'
     assert json.loads((state/'committed'/'ai'/'test1.json').read_text())['delivery']['exit'] == 0
     s = show(); assert s['sources']['tg:1']['message_id'] == 5 and s['sources']['tg:2']['message_id'] is None
     assert not s['pending'] and (state/'committed'/'ai'/'test1.json').is_file()
@@ -86,9 +93,18 @@ with tempfile.TemporaryDirectory() as d:
     # a pending report that advances no source is still returned by begin
     b3, rd3, batch3 = prepared('empty', 'tg:2')
     stage(dict(batch3, sources={'tg:2': {'complete': False}}))
-    assert 'empty' in begin('next', 'tg:1')['pending']
+    nx = begin('next', 'tg:1'); assert nx['run_dir'] is None and 'empty' in nx['pending']
     deliver('empty', str(rd3/'report.md'))
 
+    # a tampered snapshot is never sent
+    bt, rdt, batcht = prepared('tamper', 'tg:2'); stage(batcht)
+    (rdt/'.staged-report.md').write_text('tampered'); deliver('tamper', ok=False, err='changed')
+    run('drop', '--digest', 'ai', 'tamper', '--reason', 'test')
+    # destination changed between begin and stage: refused
+    bd, rdd, batchd = prepared('dest', 'tg:2')
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900', 'thread': 5}}}))
+    stage(batchd, ok=False, err='destination changed')
+    conf()
     # owner moves the digest to another chat: the old report can't be committed, drop unblocks it
     b4, rd4, batch4 = prepared('moved', 'tg:1')
     stage(dict(batch4, sources={'tg:1': src(b4, rd4, 'tg:1', 6)}))
@@ -154,8 +170,9 @@ with tempfile.TemporaryDirectory() as d:
     conf()
     # iva missing: JSON error, report stays pending
     b8, rd8, batch8 = prepared('noiva', 'tg:2'); stage(batch8)
-    env['DIGEST_BOOKMARKS_IVA'] = str(root/'missing-iva'); deliver('noiva', ok=False, err='could not run iva')
-    env['DIGEST_BOOKMARKS_IVA'] = str(fake); assert 'noiva' in show()['pending']
+    saved = env['PATH']; env['PATH'] = str(root/'empty-path')
+    deliver('noiva', ok=False, err='could not run iva'); env['PATH'] = saved
+    assert 'noiva' in show()['pending']
 
     # 1.0.x state: cursors kept as digest "default"; an old pending report can be dropped, not crash
     v1 = root/'v1'; conf(sd=v1, name='default')

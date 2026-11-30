@@ -4,11 +4,13 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+import shutil
 import tempfile
 
 DEFAULT = Path(os.environ.get('ASSISTANT_DATA_DIR', 'data')) / 'plugin-data' / 'digest-bookmarks'
@@ -144,17 +146,23 @@ def execute(args):
                     or (root / 'committed' / name / (run_id + '.json')).exists() \
                     or (root / 'committed' / name / (run_id + '.dropped.json')).exists():
                 raise Fail('run_id already used: ' + run_id)
+            if d['pending']:
+                # Deliver or drop these first, then begin again: cursors may move, so no run starts now.
+                atomic(path, state)
+                return {'digest': name, 'run_dir': None, 'pending': d['pending'],
+                        'next': 'deliver or drop each pending run, then run begin again'}
             cutoff = dt.datetime.now(dt.timezone.utc).isoformat()
             for source in args.sources:
                 d['sources'].setdefault(source, {
                     'timestamp': args.bootstrap, 'message_id': None, 'bootstrap': True})
             private_dir(run_dir)
-            d['runs'][run_id] = {'cutoff': cutoff}  # frozen; stage must use exactly this
+            # frozen: stage must use exactly this cutoff and destination
+            d['runs'][run_id] = {'cutoff': cutoff, 'chat': d['chat'], 'thread': d['thread']}
             atomic(path, state)
             # Every pending report of this digest, also those that advance no source.
-            return {'digest': name, 'chat': chat, 'cutoff': cutoff, 'run_dir': str(run_dir),
-                    'sources': {s: d['sources'][s] for s in args.sources},
-                    'pending': d['pending']}
+            return {'digest': name, 'chat': chat, 'thread': d['thread'], 'cutoff': cutoff,
+                    'run_dir': str(run_dir), 'sources': {s: d['sources'][s] for s in args.sources},
+                    'pending': {}}
         if args.command == 'stage':
             batch = read_json(Path(args.batch))
             if not isinstance(batch, dict) or not isinstance(batch.get('sources'), dict):
@@ -168,6 +176,9 @@ def execute(args):
             cutoff = stamp(batch.get('cutoff'), 'cutoff')
             if batch['cutoff'] != d['runs'][run_id]['cutoff']:
                 raise Fail('cutoff differs from the one frozen by begin')
+            begun = d['runs'][run_id]
+            if (begun.get('chat'), begun.get('thread')) != (d['chat'], d['thread']):
+                raise Fail('destination changed since begin; begin a new run')
             run_dir = root / 'runs' / name / run_id
             report = Path(str(batch.get('report', '')))
             if not report.is_absolute() or not inside(report, run_dir) or not report.is_file() or not report.stat().st_size:
@@ -197,13 +208,18 @@ def execute(args):
                 if old.get('message_id') is not None and mid <= old['message_id']:
                     raise Fail('message id must advance')
                 eligible[source] = dict(entry)
-            durable(report)
+            # Snapshot the validated report: retries send exactly these bytes.
+            snapshot = run_dir / '.staged-report.md'
+            fd, tmp = tempfile.mkstemp(dir=run_dir, prefix='.write-')
+            os.close(fd); shutil.copyfile(report, tmp); os.replace(tmp, snapshot)
+            durable(snapshot)
+            digest_sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
             for entry in eligible.values(): durable(Path(entry['archive']))
             busy = {s for p in d['pending'].values() for s in p['sources']}
             if busy & set(eligible): raise Fail('resolve older pending report first')
             # Keep even an empty batch: its report may still need recovery.
             del d['runs'][run_id]
-            d['pending'][run_id] = {'report': str(report), 'chat': d['chat'], 'thread': d['thread'], 'attempts': [],
+            d['pending'][run_id] = {'report': str(snapshot), 'sha256': digest_sha, 'chat': d['chat'], 'thread': d['thread'], 'attempts': [],
                                     'cutoff': batch['cutoff'], 'sources': eligible}
             atomic(path, state)
             return {'staged': run_id, 'digest': name, 'sources': len(eligible)}
@@ -221,7 +237,11 @@ def execute(args):
             attempt = {'started': dt.datetime.now(dt.timezone.utc).isoformat()}
             batch.setdefault('attempts', []).append(attempt)
             atomic(path, state)
-            cmd = [os.environ.get('DIGEST_BOOKMARKS_IVA', 'iva'), 'post', '--md-file', batch['report'], '--chat', batch['chat']]
+            snap = Path(batch['report'])
+            if batch.get('sha256') is None or not snap.is_file() \
+                    or hashlib.sha256(snap.read_bytes()).hexdigest() != batch['sha256']:
+                raise Fail('staged report snapshot is missing or changed; drop this run')
+            cmd = ['iva', 'post', '--md-file', str(snap), '--chat', batch['chat']]
             if batch['thread']: cmd += ['--thread-id', batch['thread']]
             try:
                 p = subprocess.run(cmd, capture_output=True, text=True, timeout=POST_TIMEOUT)
