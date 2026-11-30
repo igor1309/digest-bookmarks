@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,9 @@ import tempfile
 DEFAULT = Path(os.environ.get('ASSISTANT_DATA_DIR', 'data')) / 'plugin-data' / 'digest-bookmarks'
 SAFE = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_')
 SAFE_CHAT = SAFE | set('@:.')
+CHAT_ID = re.compile(r'^(-?[0-9]{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31})$')  # never a CLI flag
+LOCAL_IMAGE = re.compile(r'!\[[^\]]*\]\((?!https?://)')
+MAX_ATTEMPTS = 3
 MAX_REPORT_CHARS = 32768  # iva post's limit for one rich message
 POST_TIMEOUT = 120
 
@@ -55,7 +59,13 @@ def private_dir(path):
         if not parent.exists():
             parent.mkdir(mode=0o700)
             os.chmod(parent, 0o700)  # mkdir's mode is masked by umask
+            fsync_dir(parent.parent)  # the new entry survives a crash before state refers to it
     return path
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
 
 def durable(path):
     """fsync a file and its folder, so a pending record never points at data lost in a crash."""
@@ -104,7 +114,9 @@ def authorized_chat(root, name):
     entry = conf.get('digests', {}).get(name) if isinstance(conf, dict) else None
     if not isinstance(entry, dict) or not entry.get('chat'):
         raise Fail('digest ' + name + ' is not configured by the owner in ' + str(root / 'digests.json'))
-    chat = safe_id(str(entry['chat']), 'configured chat', SAFE_CHAT)
+    chat = str(entry['chat'])
+    if not CHAT_ID.match(chat):
+        raise Fail('configured chat must be a Telegram chat id (digits, optional leading -) or @username')
     thread = entry.get('thread')
     if thread is not None and (not str(thread).isdigit()):
         raise Fail('configured thread must be a numeric forum topic id')
@@ -185,6 +197,8 @@ def execute(args):
                 raise Fail('durable nonempty report inside ' + str(run_dir) + ' required')
             if len(report.read_text()) > MAX_REPORT_CHARS:
                 raise Fail('report longer than ' + str(MAX_REPORT_CHARS) + ' characters; iva post would refuse it')
+            if LOCAL_IMAGE.search(report.read_text()):
+                raise Fail('report links a local image; iva post refuses those without --allow-upload. Use https links or none')
             eligible = {}
             for source, entry in batch['sources'].items():
                 if not isinstance(entry, dict): raise Fail('source entry must be an object: ' + source)
@@ -207,19 +221,19 @@ def execute(args):
                 if when < stamp(old['timestamp']): raise Fail('timestamp regression')
                 if old.get('message_id') is not None and mid <= old['message_id']:
                     raise Fail('message id must advance')
-                eligible[source] = dict(entry)
+                eligible[source] = dict(entry, archive=str(archive.resolve().relative_to(root.resolve())))
             # Snapshot the validated report: retries send exactly these bytes.
             snapshot = run_dir / '.staged-report.md'
             fd, tmp = tempfile.mkstemp(dir=run_dir, prefix='.write-')
             os.close(fd); shutil.copyfile(report, tmp); os.replace(tmp, snapshot)
             durable(snapshot)
             digest_sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
-            for entry in eligible.values(): durable(Path(entry['archive']))
+            for entry in eligible.values(): durable(root / entry['archive'])
             busy = {s for p in d['pending'].values() for s in p['sources']}
             if busy & set(eligible): raise Fail('resolve older pending report first')
             # Keep even an empty batch: its report may still need recovery.
             del d['runs'][run_id]
-            d['pending'][run_id] = {'report': str(snapshot), 'sha256': digest_sha, 'chat': d['chat'], 'thread': d['thread'], 'attempts': [],
+            d['pending'][run_id] = {'report': str(snapshot.relative_to(root)), 'sha256': digest_sha, 'chat': d['chat'], 'thread': d['thread'], 'attempts': [],
                                     'cutoff': batch['cutoff'], 'sources': eligible}
             atomic(path, state)
             return {'staged': run_id, 'digest': name, 'sources': len(eligible)}
@@ -233,29 +247,41 @@ def execute(args):
             for source, entry in batch['sources'].items():
                 if d['sources'].get(source) != entry.get('expected'):
                     raise Fail('stale pending cursor')
+            snap = root / batch['report']
+            if batch.get('sha256') is None or not snap.is_file():
+                raise Fail('staged report snapshot is missing; drop this run')
+            data = snap.read_bytes()
+            if hashlib.sha256(data).hexdigest() != batch['sha256']:
+                raise Fail('staged report snapshot changed; drop this run')
+            if len(batch.get('attempts', [])) >= MAX_ATTEMPTS:
+                raise Fail(str(MAX_ATTEMPTS) + ' attempts failed; ask the owner to fix the cause or drop this run')
             # Record the attempt first: if we crash mid-send, the next run sees it and re-sends (a duplicate, never a loss).
             attempt = {'started': dt.datetime.now(dt.timezone.utc).isoformat()}
             batch.setdefault('attempts', []).append(attempt)
             atomic(path, state)
-            snap = Path(batch['report'])
-            if batch.get('sha256') is None or not snap.is_file() \
-                    or hashlib.sha256(snap.read_bytes()).hexdigest() != batch['sha256']:
-                raise Fail('staged report snapshot is missing or changed; drop this run')
-            cmd = ['iva', 'post', '--md-file', str(snap), '--chat', batch['chat']]
+            # Re-read the owner's config right before sending: an edit applies to every send not yet started.
+            if authorized_chat(root, name) != (batch['chat'], batch['thread']):
+                attempt.update(exit=None, output='destination changed before send; nothing sent')
+                atomic(path, state)
+                raise Fail('destination of this report is no longer the configured one; drop it and re-run the digest')
+            cmd = ['iva', 'post', '--md-file', '-', '--chat', batch['chat']]
             if batch['thread']: cmd += ['--thread-id', batch['thread']]
-            try:
-                p = subprocess.run(cmd, capture_output=True, text=True, timeout=POST_TIMEOUT)
-                code, out = p.returncode, (p.stdout + p.stderr).strip()[-500:]
+            try:  # the verified bytes go on stdin: nothing can swap the file between check and send
+                p = subprocess.run(cmd, input=data, capture_output=True, timeout=POST_TIMEOUT)
+                code = p.returncode
+                out = (p.stdout + p.stderr).decode('utf-8', 'replace').strip()[-500:]
             except subprocess.TimeoutExpired:
                 code, out = None, 'iva post timed out after ' + str(POST_TIMEOUT) + 's; delivery unknown'
             except OSError as e:
                 code, out = None, 'could not run iva: ' + str(e)
-            attempt.update(finished=dt.datetime.now(dt.timezone.utc).isoformat(), exit=code, output=out)
-            if code != 0:
+            acked = code == 0 and ('Rich post sent to ' + batch['chat']) in out
+            attempt.update(finished=dt.datetime.now(dt.timezone.utc).isoformat(), exit=code, output=out, acked=acked)
+            if not acked:
                 atomic(path, state)
-                raise Fail('delivery failed, report stays pending: ' + out)
+                raise Fail('delivery not acknowledged, report stays pending: ' + out)
             evidence = {'via': 'iva post', 'chat': batch['chat'], 'thread': batch['thread'],
-                        'report': batch['report'], 'exit': 0, 'output': out, 'at': attempt['finished']}
+                        'report': batch['report'], 'sha256': batch['sha256'], 'exit': 0,
+                        'acknowledgement': 'Rich post sent to ' + batch['chat'], 'output': out, 'at': attempt['finished']}
             for source, entry in batch['sources'].items():
                 d['sources'][source] = {
                     'timestamp': entry['timestamp'], 'message_id': entry['message_id'],

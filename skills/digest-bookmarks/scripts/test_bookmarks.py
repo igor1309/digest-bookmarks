@@ -11,9 +11,10 @@ assert script.read_text().count('os.environ') == 1 and "['iva', 'post'" in scrip
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
     state = root / 'state'
-    # fake `iva`: logs its arguments, exits with the code in fake_exit
-    fake = root/'iva'; calls = root/'calls'; fake_exit = root/'fake_exit'; fake_exit.write_text('0')
-    fake.write_text('#!/bin/sh\necho "$@" >> ' + str(calls) + '\necho "Rich post sent to $5"\nexit $(cat ' + str(fake_exit) + ')\n')
+    # fake `iva`: logs its arguments, keeps stdin, acknowledges unless fake_noack exists, exits with the code in fake_exit
+    fake = root/'iva'; calls = root/'calls'; sent = root/'sent'; fake_exit = root/'fake_exit'; fake_exit.write_text('0')
+    fake.write_text('#!/bin/sh\necho "$@" >> ' + str(calls) + '\ncat > ' + str(sent) + '\n[ -e ' + str(root/'fake_noack')
+                    + ' ] || echo "Rich post sent to $5"\nexit $(cat ' + str(fake_exit) + ')\n')
     fake.chmod(0o755)
     env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
     def run(*args, ok=True, err=None, sd=None):
@@ -23,10 +24,10 @@ with tempfile.TemporaryDirectory() as d:
         out = json.loads(p.stdout)
         if err: assert err in out['error'], (err, out)
         return out
-    def conf(chat='tg:900', sd=None, name='ai'):
+    def conf(chat='-100900', sd=None, name='ai'):
         (sd or state).mkdir(exist_ok=True)
         ((sd or state)/'digests.json').write_text(json.dumps({'digests': {name: {'chat': chat}}}))
-    def begin(run_id, *sources, chat='tg:900', digest='ai', ok=True, err=None, sd=None):
+    def begin(run_id, *sources, chat='-100900', digest='ai', ok=True, err=None, sd=None):
         return run('begin', '--digest', digest, '--chat', chat, '--run-id', run_id,
                    '--bootstrap', '2026-10-20T00:00:00+03:00', *sources, ok=ok, err=err, sd=sd)
     def prepared(run_id, *sources):
@@ -34,7 +35,7 @@ with tempfile.TemporaryDirectory() as d:
         b = begin(run_id, *sources)
         rd = Path(b['run_dir'])
         (rd/'report.md').write_text('A durable digest'); (rd/'archive.json').write_text('[]')
-        return b, rd, {'run_id': run_id, 'digest': 'ai', 'chat': 'tg:900', 'cutoff': b['cutoff'],
+        return b, rd, {'run_id': run_id, 'digest': 'ai', 'chat': '-100900', 'cutoff': b['cutoff'],
                        'report': str(rd/'report.md'), 'sources': {}}
     def src(b, rd, source, mid, ts='2026-10-21T17:00:00+00:00'):
         return {'expected': b['sources'][source], 'complete': True, 'timestamp': ts,
@@ -50,7 +51,7 @@ with tempfile.TemporaryDirectory() as d:
     # nothing runs before the owner configures the digest; only its chat is allowed
     begin('t0', 'tg:1', ok=False, err='not configured')
     conf()
-    begin('t0', 'tg:1', chat='tg:666', ok=False, err='not authorized')
+    begin('t0', 'tg:1', chat='-100666', ok=False, err='not authorized')
     begin('t0', 'tg:1', digest='other', ok=False, err='not configured')
 
     b, rd, batch = prepared('test1', 'tg:1', 'tg:2')
@@ -61,7 +62,7 @@ with tempfile.TemporaryDirectory() as d:
     batch['sources'] = {'tg:1': src(b, rd, 'tg:1', 5), 'tg:2': {'complete': False}}
     # cutoff must be the one begin froze; chat must be the configured one
     stage(dict(batch, cutoff='2099-01-01T00:00:00+00:00'), ok=False, err='frozen by begin')
-    stage(dict(batch, chat='tg:666'), ok=False, err='chat')
+    stage(dict(batch, chat='-100666'), ok=False, err='chat')
     stage(dict(batch, run_id='never-begun'), ok=False, err='not begun')
     # two runs begun before either staged: the second may not stage a source the first holds
     b2, rd2, batch2 = prepared('overlap', 'tg:1')
@@ -79,11 +80,16 @@ with tempfile.TemporaryDirectory() as d:
     w = begin('waiting', 'tg:1'); assert w['run_dir'] is None and 'test1' in w['pending']
     # delivery goes through iva post to the configured chat; a failed send keeps the report pending
     deliver('nope', ok=False, err='unknown run_id')
-    fake_exit.write_text('1'); deliver('test1', ok=False, err='delivery failed')
+    fake_exit.write_text('1'); deliver('test1', ok=False, err='not acknowledged')
     s = show(); assert 'test1' in s['pending'] and s['sources']['tg:1'] == old
     assert s['pending']['test1']['attempts'][-1]['exit'] == 1
-    fake_exit.write_text('0'); deliver('test1')
-    assert calls.read_text().splitlines()[-1] == 'post --md-file ' + str(rd/'.staged-report.md') + ' --chat tg:900'
+    # exit 0 without the acknowledgement line does not advance either
+    fake_exit.write_text('0'); (root/'fake_noack').write_text(''); deliver('test1', ok=False, err='not acknowledged')
+    assert show()['sources']['tg:1'] == old; (root/'fake_noack').unlink()
+    assert not Path(show()['pending']['test1']['report']).is_absolute()  # survives a move of the data dir
+    deliver('test1')
+    assert calls.read_text().splitlines()[-1] == 'post --md-file - --chat -100900'
+    assert sent.read_text() == 'A durable digest'  # verified bytes go on stdin
     assert (rd/'.staged-report.md').read_text() == 'A durable digest'
     assert json.loads((state/'committed'/'ai'/'test1.json').read_text())['delivery']['exit'] == 0
     s = show(); assert s['sources']['tg:1']['message_id'] == 5 and s['sources']['tg:2']['message_id'] is None
@@ -102,13 +108,13 @@ with tempfile.TemporaryDirectory() as d:
     run('drop', '--digest', 'ai', 'tamper', '--reason', 'test')
     # destination changed between begin and stage: refused
     bd, rdd, batchd = prepared('dest', 'tg:2')
-    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900', 'thread': 5}}}))
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': '-100900', 'thread': 5}}}))
     stage(batchd, ok=False, err='destination changed')
     conf()
     # owner moves the digest to another chat: the old report can't be committed, drop unblocks it
     b4, rd4, batch4 = prepared('moved', 'tg:1')
     stage(dict(batch4, sources={'tg:1': src(b4, rd4, 'tg:1', 6)}))
-    conf('tg:901')
+    conf('-100901')
     n = len(calls.read_text().splitlines())
     deliver('moved', ok=False, err='no longer the configured one')
     assert len(calls.read_text().splitlines()) == n  # nothing sent to either chat
@@ -116,7 +122,7 @@ with tempfile.TemporaryDirectory() as d:
     run('drop', '--digest', 'ai', 'moved', '--reason', 'chat changed by owner')
     s = show(); assert not s['pending'] and s['sources']['tg:1']['message_id'] == 5  # not advanced
     assert (state/'committed'/'ai'/'moved.dropped.json').is_file()
-    begin('moved', 'tg:1', chat='tg:901', ok=False, err='already used')
+    begin('moved', 'tg:1', chat='-100901', ok=False, err='already used')
     conf()
 
     # stale, regression, future, same-second
@@ -135,9 +141,9 @@ with tempfile.TemporaryDirectory() as d:
     (root/'outside.md').write_text('x'); stage(dict(batch6, report=str(root/'outside.md')), ok=False, err='inside')
 
     # invalid input -> JSON error, never a traceback
-    run('begin','--digest','ai','--chat','tg:900','--run-id','z','--bootstrap','yesterday','tg:1', ok=False, err='bootstrap')
-    run('begin','--digest','ai','--chat','tg:900','--run-id','z','--bootstrap','2026-10-20T00:00:00','tg:1', ok=False, err='timezone')
-    run('begin','--digest','../x','--chat','tg:900','--run-id','z','--bootstrap','2026-10-20T00:00:00Z','tg:1', ok=False, err='unsafe')
+    run('begin','--digest','ai','--chat','-100900','--run-id','z','--bootstrap','yesterday','tg:1', ok=False, err='bootstrap')
+    run('begin','--digest','ai','--chat','-100900','--run-id','z','--bootstrap','2026-10-20T00:00:00','tg:1', ok=False, err='timezone')
+    run('begin','--digest','../x','--chat','-100900','--run-id','z','--bootstrap','2026-10-20T00:00:00Z','tg:1', ok=False, err='unsafe')
     (root/'batch.json').write_text('{not json'); run('stage','--digest','ai',str(root/'batch.json'), ok=False, err='invalid JSON')
     stage([], ok=False, err='object'); stage(dict(batch6, run_id='../evil'), ok=False, err='unsafe')
     stage(dict(batch6, cutoff='soon'), ok=False, err='cutoff')
@@ -152,7 +158,7 @@ with tempfile.TemporaryDirectory() as d:
     own = root/'own'; own.mkdir(mode=0o755); os.chmod(own, 0o755); conf(sd=own)
     begin('p1', 'tg:1', sd=own); assert oct(os.stat(own).st_mode & 0o777) == '0o755'
     # relative state dir still yields an absolute run_dir
-    p = subprocess.run([sys.executable, str(script), '--state-dir', 'own', 'begin', '--digest', 'ai', '--chat', 'tg:900',
+    p = subprocess.run([sys.executable, str(script), '--state-dir', 'own', 'begin', '--digest', 'ai', '--chat', '-100900',
         '--run-id', 'rel1', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1'], capture_output=True, text=True, cwd=root)
     assert Path(json.loads(p.stdout)['run_dir']).is_absolute(), p.stdout
     # show without --digest lists only configured digests
@@ -161,18 +167,33 @@ with tempfile.TemporaryDirectory() as d:
     assert list(run('show', sd=own)['digests']) == ['ai']
 
     # forum topic from the config is passed as --thread-id; oversized report refused at stage
-    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900', 'thread': 42}}}))
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': '-100900', 'thread': 42}}}))
     b7, rd7, batch7 = prepared('topic', 'tg:2')
     (rd7/'big.md').write_text('x' * 32769)
     stage(dict(batch7, report=str(rd7/'big.md')), ok=False, err='longer than')
     stage(batch7); deliver('topic')
-    assert calls.read_text().splitlines()[-1].endswith('--chat tg:900 --thread-id 42')
+    assert calls.read_text().splitlines()[-1].endswith('--chat -100900 --thread-id 42')
     conf()
     # iva missing: JSON error, report stays pending
     b8, rd8, batch8 = prepared('noiva', 'tg:2'); stage(batch8)
     saved = env['PATH']; env['PATH'] = str(root/'empty-path')
     deliver('noiva', ok=False, err='could not run iva'); env['PATH'] = saved
-    assert 'noiva' in show()['pending']
+    assert 'noiva' in show()['pending']; run('drop', '--digest', 'ai', 'noiva', '--reason', 'test')
+
+    # after 3 failed attempts deliver stops; the owner fixes the cause or drops
+    b9, rd9, batch9 = prepared('stuck', 'tg:2'); stage(batch9); fake_exit.write_text('1')
+    for _ in range(3): deliver('stuck', ok=False, err='not acknowledged')
+    n = len(calls.read_text().splitlines())
+    deliver('stuck', ok=False, err='attempts failed'); assert len(calls.read_text().splitlines()) == n
+    fake_exit.write_text('0'); run('drop', '--digest', 'ai', 'stuck', '--reason', 'test')
+    # local images are refused at stage; https images are fine
+    b10, rd10, batch10 = prepared('img', 'tg:2')
+    (rd10/'report.md').write_text('![x](/tmp/a.png)'); stage(batch10, ok=False, err='local image')
+    (rd10/'report.md').write_text('![x](https://e.com/a.png)'); stage(batch10); deliver('img')
+    # a chat that could read as a CLI flag is refused
+    conf('--allow-upload')
+    run('begin', '--digest', 'ai', '--chat=--allow-upload', '--run-id', 'flag', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1',
+        ok=False, err='Telegram chat id'); conf()
 
     # 1.0.x state: cursors kept as digest "default"; an old pending report can be dropped, not crash
     v1 = root/'v1'; conf(sd=v1, name='default')

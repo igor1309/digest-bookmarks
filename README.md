@@ -14,13 +14,24 @@ format is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks
 
 ## How delivery is verified
 
-`deliver` runs `iva post --md-file <snapshot> --chat <chat> [--thread-id <topic>]` itself,
-with the chat and topic taken from the owner's `digests.json`, never from the conversation.
-The destination is fixed when a run begins; staging refuses if the owner changed it since.
-The snapshot is saved at staging with its SHA-256, and every retry sends those same bytes. `iva
-post` refuses any chat outside Iva's allowlist and exits non-zero when Telegram rejects the
-message. Only exit 0 advances the cursors; the command line, exit code and output are kept in
-`committed/<digest>/<run_id>.json`. Report content is never sent as a chat reply.
+`deliver` runs `iva post --md-file - --chat <chat> [--thread-id <topic>]` itself, with the
+chat and topic taken from the owner's `digests.json`, never from the conversation. A chat must
+be a numeric Telegram id or an `@username`, so it can never be read as a command-line flag.
+The destination is fixed when a run begins; staging refuses if the owner changed it since, and
+`deliver` re-reads `digests.json` right before each send, so an owner's edit applies to every
+send not yet started. The snapshot is saved at staging with its SHA-256; `deliver` reads it,
+checks the hash and passes those verified bytes to `iva post` on stdin. Iva's outbound gate
+may redact secrets from them or reformat the Markdown for Telegram before sending. `iva post`
+refuses any chat outside Iva's allowlist and exits non-zero when Telegram rejects the message.
+Cursors advance only on exit 0 together with its acknowledgement line `Rich post sent to
+<chat>`; the command, exit code, output and hash are kept in `committed/<digest>/<run_id>.json`.
+Report content is never sent as a chat reply.
+
+A report that cannot be delivered never blocks the digest for good: after 3 failed attempts
+`deliver` stops retrying and the owner either fixes the cause or runs `drop`, which leaves the
+cursors, so the next run reads that interval again. Reports linking local images are refused
+at staging (`iva post` would refuse them), and reports left pending by older versions are
+dropped the same way.
 
 The script reads no key itself, but what it runs does:
 
@@ -30,6 +41,8 @@ The script reads no key itself, but what it runs does:
   Iva's outbound gate uses those keys to redact secrets from the text before it leaves.
 - The text sent passes that gate and is recorded in Iva's Trace (`gate.outbound`), so excerpts
   of every report stay in Iva's journal as well as in this plugin's folder.
+
+Paths in `bookmarks.json` are relative to the data folder, so pending reports survive moving it.
 
 Its only network traffic is that `iva post` call to api.telegram.org; the script has no
 network code. It always runs Iva's own `iva` from `PATH`, with no override.
@@ -118,7 +131,10 @@ It runs only in a temporary directory and sends nothing: a stand-in replaces `iv
 
 ## Keys
 
-TELEGRAM_BOT_TOKEN
+- TELEGRAM_BOT_TOKEN
+- TELEGRAM_ALLOWED_USER_IDS
+- TELEGRAM_DIGEST_CHAT_ID
+- (inherited) every other key in Iva's `.env` is in the environment of the script and of `iva post`; neither reads them except as above.
 
 ## Network
 
