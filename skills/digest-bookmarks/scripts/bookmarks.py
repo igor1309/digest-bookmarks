@@ -67,7 +67,7 @@ def read_json(path, default=None):
 
 def load(root):
     state = read_json(root / 'bookmarks.json', {'version': 2, 'digests': {}})
-    if state.get('version') == 1:  # 1.0.x: one unnamed digest, chat bound on next begin
+    if state.get('version') == 1:  # 1.0.x: one unnamed digest; the owner configures 'default'
         state = {'version': 2, 'digests': {'default': {
             'chat': None, 'sources': state.get('sources', {}), 'pending': state.get('pending', {})}}}
     if state.get('version') != 2 or not isinstance(state.get('digests'), dict):
@@ -80,15 +80,23 @@ def inside(path, folder):
     except ValueError:
         return False
 
-def digest_of(state, name, chat=None, create=False):
+def authorized_chat(root, name):
+    """The owner's digests.json is the only source of authorization; the script never writes it."""
+    conf = read_json(root / 'digests.json', {})
+    entry = conf.get('digests', {}).get(name) if isinstance(conf, dict) else None
+    if not isinstance(entry, dict) or not entry.get('chat'):
+        raise Fail('digest ' + name + ' is not configured by the owner in ' + str(root / 'digests.json'))
+    return safe_id(entry['chat'], 'configured chat', SAFE_CHAT)
+
+def digest_of(state, root, name, chat=None, create=False):
+    allowed = authorized_chat(root, name)
+    if chat is not None and chat != allowed:
+        raise Fail('chat ' + chat + ' is not authorized for digest ' + name)
     d = state['digests'].get(name)
     if d is None:
         if not create: raise Fail('unknown digest: ' + name)
-        d = state['digests'][name] = {'chat': chat, 'sources': {}, 'pending': {}}
-    if chat is not None:
-        if d['chat'] is None: d['chat'] = chat
-        elif d['chat'] != chat:
-            raise Fail('digest ' + name + ' is bound to another chat; not authorized for ' + chat)
+        d = state['digests'][name] = {'sources': {}, 'pending': {}}
+    d['chat'] = allowed
     return d
 
 def execute(args):
@@ -97,14 +105,14 @@ def execute(args):
         path = root / 'bookmarks.json'
         state = load(root)
         if args.command == 'show':
-            return state if not args.digest else digest_of(state, safe_id(args.digest, 'digest'))
+            return state if not args.digest else digest_of(state, root, safe_id(args.digest, 'digest'))
         name = safe_id(args.digest, 'digest')
         if args.command == 'begin':
             chat = safe_id(args.chat, 'chat', SAFE_CHAT)
             run_id = safe_id(args.run_id, 'run_id')
             stamp(args.bootstrap, 'bootstrap')
             for s in args.sources: safe_id(s, 'source', SAFE_CHAT)
-            d = digest_of(state, name, chat, create=True)
+            d = digest_of(state, root, name, chat, create=True)
             if run_id in d['pending']: raise Fail('run already pending')
             cutoff = dt.datetime.now(dt.timezone.utc).isoformat()
             for source in args.sources:
@@ -122,8 +130,8 @@ def execute(args):
                 raise Fail('batch must be an object with sources')
             run_id = safe_id(batch.get('run_id'), 'run_id')
             if batch.get('digest') != name: raise Fail('batch digest does not match --digest')
-            d = digest_of(state, name)
-            if batch.get('chat') != d['chat']: raise Fail('batch chat is not the chat bound to this digest')
+            d = digest_of(state, root, name)
+            if batch.get('chat') != d['chat']: raise Fail('batch chat is not the authorized chat of this digest')
             if run_id in d['pending']: raise Fail('run already pending')
             cutoff = stamp(batch.get('cutoff'), 'cutoff')
             run_dir = root / 'runs' / name / run_id
@@ -163,9 +171,11 @@ def execute(args):
         if args.command == 'commit':
             run_id = safe_id(args.run_id, 'run_id')
             if not args.delivery_evidence.strip(): raise Fail('delivery evidence required')
-            d = digest_of(state, name)
+            d = digest_of(state, root, name)
             if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
             batch = d['pending'][run_id]
+            if batch['chat'] != d['chat']:
+                raise Fail('chat of this report is no longer authorized; deliver nothing, re-run the digest')
             if args.delivered_chat != batch['chat']:
                 raise Fail('delivered chat does not match the chat of this report')
             if args.delivered_report != batch['report']:

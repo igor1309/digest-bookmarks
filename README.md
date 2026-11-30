@@ -1,7 +1,7 @@
 # digest-bookmarks
 
 An Iva plugin that keeps a persistent per-source cursor for recurring digests. Each digest
-has a name, the one chat it is delivered to, and a cursor per source. A run reads each source
+has a name, a cursor per source, and the one chat the owner allowed it to be delivered to. A run reads each source
 from where the last delivered digest stopped instead of a fixed calendar window, saves the
 finished report before delivery, and advances cursors only after delivery of that report to
 that chat is confirmed. A run that was missed or crashed is picked up by the next one.
@@ -14,7 +14,7 @@ is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks/script
 ## What it does not do
 
 It does not fetch sources, send messages or schedule runs: the agent does those with its own
-tools. The script checks mechanical invariants: the digest is bound to one chat, cursors are
+tools. The script checks mechanical invariants: the digest and chat are listed by the owner, cursors are
 not stale, IDs only advance, nothing is newer than the frozen cutoff, the report and archives
 exist inside the run's private folder, and the delivery being committed names the same report
 and chat as the pending run. It cannot prove that a fetch was complete, that the analysis was
@@ -36,14 +36,25 @@ delivered again, so the owner may get a duplicate.
 iva plugin add igor1309/digest-bookmarks
 ```
 
-No setup. The first `begin` of a digest binds it to the chat it names.
+## Setup
+
+The owner lists each digest and its chat in
+`data/plugin-data/digest-bookmarks/digests.json` (under `$ASSISTANT_DATA_DIR` if set):
+
+```json
+{"digests": {"ai": {"chat": "tg:-1001234567"}}}
+```
+
+The script only reads this file. A digest or chat that is not listed is refused, and a
+report staged for a chat the owner has since removed is never committed.
 
 ## Data it keeps
 
 Everything is under `$ASSISTANT_DATA_DIR/plugin-data/digest-bookmarks/`
 (fallback `data/plugin-data/digest-bookmarks/`), created with mode 0700:
 
-- `bookmarks.json`: per digest, the bound chat, the cursors (timestamp and message id per
+- `digests.json`: written by the owner, the allowed chat per digest.
+- `bookmarks.json`: per digest, the cursors (timestamp and message id per
   source) and the pending reports.
 - `runs/<digest>/<run_id>/`: the report and the archive of fetched source messages for each
   run. These hold copies of the source content.
@@ -62,8 +73,8 @@ rm -rf data/plugin-data/digest-bookmarks   # also drops cursors, reports and arc
 
 ## Upgrade from 1.0.x
 
-1.0.x state has no digest names. It is read as the digest `default`, which is bound to a chat
-on its next `begin`.
+1.0.x state has no digest names. It is read as the digest `default`; add `default` with its
+chat to `digests.json`.
 
 ## Test
 

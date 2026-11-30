@@ -16,9 +16,9 @@ with tempfile.TemporaryDirectory() as d:
         out = json.loads(p.stdout)
         if err: assert err in out['error'], out
         return out
-    def begin(run_id, *sources, chat='tg:900', digest='ai'):
+    def begin(run_id, *sources, chat='tg:900', digest='ai', ok=True, err=None):
         return run('begin', '--digest', digest, '--chat', chat, '--run-id', run_id,
-                   '--bootstrap', '2026-10-20T00:00:00+03:00', *sources)
+                   '--bootstrap', '2026-10-20T00:00:00+03:00', *sources, ok=ok, err=err)
     def files(start):
         rd = Path(start['run_dir'])
         (rd/'report.md').write_text('A durable digest'); (rd/'archive.json').write_text('[]')
@@ -29,6 +29,9 @@ with tempfile.TemporaryDirectory() as d:
         return run('commit', '--digest', 'ai', run_id, '--delivered-chat', chat, '--delivered-report', report,
                    '--delivery-evidence', 'test-only fixture', ok=ok, err=err)
 
+    # nothing runs before the owner configures the digest
+    begin('test1', 'tg:1', ok=False, err='not configured')
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900'}}}))
     start = begin('test1', 'tg:1', 'tg:2')
     rd = files(start)
     assert oct(os.stat(rd).st_mode & 0o777) == '0o700' and oct(os.stat(state).st_mode & 0o777) == '0o700'
@@ -40,9 +43,9 @@ with tempfile.TemporaryDirectory() as d:
     s = run('show', '--digest', 'ai'); assert s['sources']['tg:1'] == old and 'test1' in s['pending']
     stage(batch, ok=False, err='already pending')
     begin('overlap', 'tg:1'); stage(dict(batch, run_id='overlap'), ok=False, err='inside')
-    # chat binding: another chat may not replay or begin this digest
-    run('begin', '--digest', 'ai', '--chat', 'tg:666', '--run-id', 'x',
-        '--bootstrap', '2026-10-20T00:00:00+03:00', 'tg:1', ok=False, err='not authorized')
+    # only the owner-configured chat may begin or replay this digest
+    begin('x', 'tg:1', chat='tg:666', ok=False, err='not authorized')
+    begin('x', 'tg:1', digest='other', ok=False, err='not configured')
     stage(dict(batch, run_id='overlap', chat='tg:666'), ok=False, err='chat')
     # delivery evidence must match report and chat
     commit('test1', str(rd/'report.md'), chat='tg:666', ok=False, err='chat')
@@ -55,6 +58,10 @@ with tempfile.TemporaryDirectory() as d:
     rd2 = files(begin('empty', 'tg:2'))
     stage(dict(batch, run_id='empty', report=str(rd2/'report.md'), sources={'tg:2':{'complete':False}}))
     assert 'empty' in begin('next', 'tg:1')['pending']
+    # owner moves the digest to another chat: a report staged for the old chat is never committed
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:901'}}}))
+    commit('empty', str(rd2/'report.md'), ok=False, err='no longer authorized')
+    (state/'digests.json').write_text(json.dumps({'digests': {'ai': {'chat': 'tg:900'}}}))
     commit('empty', str(rd2/'report.md'))
     # stale, regression, future, same-second
     rd3 = files(begin('r', 'tg:1'))
@@ -83,8 +90,8 @@ with tempfile.TemporaryDirectory() as d:
     run('stage','--digest','ai',str(root/'nope.json'), ok=False, err='not found')
     run('frobnicate', ok=False)
     # 1.0.x state migrates into digest "default"
-    v1 = root/'v1'; v1.mkdir(); (v1/'bookmarks.json').write_text(json.dumps({'version':1,'sources':{'tg:1':old},'pending':{}}))
+    v1 = root/'v1'; v1.mkdir(); (v1/'digests.json').write_text(json.dumps({'digests': {'default': {'chat': 'tg:900'}}})); (v1/'bookmarks.json').write_text(json.dumps({'version':1,'sources':{'tg:1':old},'pending':{}}))
     p = subprocess.run([sys.executable, str(script), '--state-dir', str(v1), 'show', '--digest', 'default'], capture_output=True, text=True)
     assert json.loads(p.stdout)['sources']['tg:1'] == old
-print('PASS: private run dirs, chat binding, delivery match, unknown run_id, pending replay without sources, '
+print('PASS: owner-configured chats only, chat change blocks old pending, private run dirs, delivery match, unknown run_id, pending replay without sources, '
       'stale cursor, regression, cutoff, same-second IDs, report location, JSON errors, v1 migration')
