@@ -10,7 +10,8 @@ script = Path(__file__).with_name('bookmarks.py')
 assert script.read_text().count('os.environ') == 1 and "['iva', 'post'" in script.read_text()
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
-    state = root / 'state'
+    sdir = lambda n: root/n/'plugin-data'/'digest-bookmarks'  # the plugin folder under ASSISTANT_DATA_DIR=root/n
+    state = sdir('state')
     # fake `iva`: logs its arguments, keeps stdin, acknowledges unless fake_noack exists, exits with the code in fake_exit
     fake = root/'iva'; calls = root/'calls'; sent = root/'sent'; fake_exit = root/'fake_exit'; fake_exit.write_text('0')
     fake.write_text('#!/bin/sh\necho "$@" >> ' + str(calls) + '\ncat > ' + str(sent) + '\n[ -e ' + str(root/'fake_noack')
@@ -18,14 +19,15 @@ with tempfile.TemporaryDirectory() as d:
     fake.chmod(0o755)
     env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"])
     def run(*args, ok=True, err=None, sd=None):
-        p = subprocess.run([sys.executable, str(script), '--state-dir', str(sd or state), *args], capture_output=True, text=True, env=env)
+        p = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True,
+                           env=dict(env, ASSISTANT_DATA_DIR=str((sd or state).parent.parent)))
         assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
         assert 'Traceback' not in p.stderr, p.stderr
         out = json.loads(p.stdout)
         if err: assert err in out['error'], (err, out)
         return out
     def conf(chat='-100900', sd=None, name='ai'):
-        (sd or state).mkdir(exist_ok=True)
+        (sd or state).mkdir(parents=True, exist_ok=True)
         ((sd or state)/'digests.json').write_text(json.dumps({'digests': {name: {'chat': chat}}}))
     def begin(run_id, *sources, chat='-100900', digest='ai', ok=True, err=None, sd=None):
         return run('begin', '--digest', digest, '--chat', chat, '--run-id', run_id,
@@ -150,16 +152,17 @@ with tempfile.TemporaryDirectory() as d:
     run('stage','--digest','ai',str(root/'nope.json'), ok=False, err='not found')
     run('frobnicate', ok=False)
     # corrupt state -> JSON error
-    bad = root/'bad'; conf(sd=bad)
+    bad = sdir('bad'); conf(sd=bad)
     (bad/'bookmarks.json').write_text(json.dumps({'version': 2, 'digests': {'ai': {'sources': [], 'pending': {}}}}))
     begin('c', 'tg:1', sd=bad, ok=False)
 
     # an existing folder's mode is never changed
-    own = root/'own'; own.mkdir(mode=0o755); os.chmod(own, 0o755); conf(sd=own)
+    own = sdir('own'); own.mkdir(parents=True, mode=0o755); os.chmod(own, 0o755); conf(sd=own)
     begin('p1', 'tg:1', sd=own); assert oct(os.stat(own).st_mode & 0o777) == '0o755'
     # relative state dir still yields an absolute run_dir
-    p = subprocess.run([sys.executable, str(script), '--state-dir', 'own', 'begin', '--digest', 'ai', '--chat', '-100900',
-        '--run-id', 'rel1', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1'], capture_output=True, text=True, cwd=root)
+    p = subprocess.run([sys.executable, str(script), 'begin', '--digest', 'ai', '--chat', '-100900',
+        '--run-id', 'rel1', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1'], capture_output=True, text=True, cwd=root,
+        env=dict(env, ASSISTANT_DATA_DIR='own'))
     assert Path(json.loads(p.stdout)['run_dir']).is_absolute(), p.stdout
     # show without --digest lists only configured digests
     (own/'bookmarks.json').write_text(json.dumps(dict(json.loads((own/'bookmarks.json').read_text()),
@@ -184,19 +187,45 @@ with tempfile.TemporaryDirectory() as d:
     b9, rd9, batch9 = prepared('stuck', 'tg:2'); stage(batch9); fake_exit.write_text('1')
     for _ in range(3): deliver('stuck', ok=False, err='not acknowledged')
     n = len(calls.read_text().splitlines())
-    deliver('stuck', ok=False, err='attempts failed'); assert len(calls.read_text().splitlines()) == n
-    fake_exit.write_text('0'); run('drop', '--digest', 'ai', 'stuck', '--reason', 'test')
-    # local images are refused at stage; https images are fine
+    deliver('stuck', ok=False, err='attempts made'); assert len(calls.read_text().splitlines()) == n
+    # the owner can allow one more attempt after the limit
+    fake_exit.write_text('1'); deliver('stuck', ok=False, err='--owner-retry')
+    fake_exit.write_text('0'); n = len(calls.read_text().splitlines())
+    run('deliver', '--digest', 'ai', 'stuck', '--owner-retry'); assert len(calls.read_text().splitlines()) == n + 1
+    # reports are text only: images and tg-widget blocks refused, links fine; symlinks and non-UTF-8 refused
     b10, rd10, batch10 = prepared('img', 'tg:2')
-    (rd10/'report.md').write_text('![x](/tmp/a.png)'); stage(batch10, ok=False, err='local image')
-    (rd10/'report.md').write_text('![x](https://e.com/a.png)'); stage(batch10); deliver('img')
+    for bad_report, why in [('![x](/tmp/a.png)', 'image'), ('![x](https://e.com/a.png)', 'image'),
+                            ('<img src="https://e.com/a.png">', 'image'), ('a\n```tg-widget\n{}\n```\n', 'tg-widget')]:
+        (rd10/'report.md').write_text(bad_report); stage(batch10, ok=False, err=why)
+    (rd10/'report.md').write_bytes(b'\xff'); stage(batch10, ok=False, err='UTF-8')
+    (root/'outside.md').write_text('secret'); (rd10/'report.md').unlink(); (rd10/'report.md').symlink_to(root/'outside.md')
+    stage(batch10, ok=False, err='inside'); (rd10/'report.md').unlink()
+    (rd10/'real.md').write_text('x'); (rd10/'report.md').symlink_to(rd10/'real.md')
+    stage(batch10, ok=False, err='regular file'); (rd10/'report.md').unlink()
+    os.mkfifo(rd10/'report.md'); stage(batch10, ok=False, err='regular file'); (rd10/'report.md').unlink()
+    (rd10/'report.md').write_text('[link](https://e.com)'); stage(batch10); deliver('img')
+    assert sent.read_text() == '[link](https://e.com)'
+    # a receipt saved before the crash moves the cursors without sending again
+    b11, rd11, batch11 = prepared('crash', 'tg:1')
+    stage(dict(batch11, sources={'tg:1': src(b11, rd11, 'tg:1', 50)}))
+    pend = json.loads((state/'bookmarks.json').read_text())['digests']['ai']['pending']['crash']
+    (state/'committed'/'ai'/'crash.json').write_text(json.dumps(dict(pend, delivery={'exit': 0})))
+    n = len(calls.read_text().splitlines())
+    out = deliver('crash'); assert out['recovered_from_receipt'] and len(calls.read_text().splitlines()) == n
+    assert show()['sources']['tg:1']['message_id'] == 50 and not show()['pending']
+    # a receipt for other bytes is not trusted
+    b12, rd12, batch12 = prepared('crash2', 'tg:2'); stage(batch12)
+    (state/'committed'/'ai'/'crash2.json').write_text(json.dumps({'sha256': 'x', 'delivery': {'exit': 0}}))
+    deliver('crash2', ok=False, err='receipt does not match'); run('drop', '--digest', 'ai', 'crash2', '--reason', 'test')
+    # no state-dir override: production state is always the owner's plugin folder
+    run('--state-dir', str(root), 'show', ok=False)
     # a chat that could read as a CLI flag is refused
     conf('--allow-upload')
     run('begin', '--digest', 'ai', '--chat=--allow-upload', '--run-id', 'flag', '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1',
         ok=False, err='Telegram chat id'); conf()
 
     # 1.0.x state: cursors kept as digest "default"; an old pending report can be dropped, not crash
-    v1 = root/'v1'; conf(sd=v1, name='default')
+    v1 = sdir('v1'); conf(sd=v1, name='default')
     (v1/'bookmarks.json').write_text(json.dumps({'version': 1, 'sources': {'tg:1': old},
         'pending': {'old1': {'report': '/x/report.md', 'cutoff': '2026-10-21T18:00:00+00:00', 'sources': {}}}}))
     s = run('show', '--digest', 'default', sd=v1); assert s['sources']['tg:1'] == old and 'old1' in s['pending']

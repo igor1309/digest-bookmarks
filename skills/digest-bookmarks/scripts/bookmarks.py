@@ -11,14 +11,15 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-import shutil
+import stat
 import tempfile
 
 DEFAULT = Path(os.environ.get('ASSISTANT_DATA_DIR', 'data')) / 'plugin-data' / 'digest-bookmarks'
 SAFE = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_')
 SAFE_CHAT = SAFE | set('@:.')
 CHAT_ID = re.compile(r'^(-?[0-9]{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31})$')  # never a CLI flag
-LOCAL_IMAGE = re.compile(r'!\[[^\]]*\]\((?!https?://)')
+IMAGE = re.compile(r'!\[|<img\b', re.I)  # text only: no media for Telegram to fetch, no upload
+WIDGET = re.compile(r'^[ \t]*(`{3,}|~{3,})[ \t]*tg-widget', re.M)  # Iva splits widgets into separate messages
 MAX_ATTEMPTS = 3
 MAX_REPORT_CHARS = 32768  # iva post's limit for one rich message
 POST_TIMEOUT = 120
@@ -135,8 +136,24 @@ def digest_of(state, root, name, chat=None, create=False):
     d['thread'] = thread
     return d
 
+def read_regular(path):
+    """Read a regular file once, refusing symlinks and special files."""
+    try: fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
+    except OSError: raise Fail('report must be a regular file: ' + str(path))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): raise Fail('report must be a regular file: ' + str(path))
+        with os.fdopen(fd, 'rb', closefd=False) as f: return f.read()
+    finally: os.close(fd)
+
+def apply(d, batch, run_id):
+    for source, entry in batch['sources'].items():
+        d['sources'][source] = {
+            'timestamp': entry['timestamp'], 'message_id': entry['message_id'],
+            'report': batch['report'], 'archive': entry['archive'], 'run_id': run_id}
+    del d['pending'][run_id]
+
 def execute(args):
-    root = Path(args.state_dir).absolute()
+    root = DEFAULT.absolute()  # always the owner's plugin data folder; no override
     with locked(root):
         path = root / 'bookmarks.json'
         state = load(root)
@@ -193,12 +210,18 @@ def execute(args):
                 raise Fail('destination changed since begin; begin a new run')
             run_dir = root / 'runs' / name / run_id
             report = Path(str(batch.get('report', '')))
-            if not report.is_absolute() or not inside(report, run_dir) or not report.is_file() or not report.stat().st_size:
-                raise Fail('durable nonempty report inside ' + str(run_dir) + ' required')
-            if len(report.read_text()) > MAX_REPORT_CHARS:
+            if not report.is_absolute() or not inside(report, run_dir):
+                raise Fail('report inside ' + str(run_dir) + ' required')
+            data = read_regular(report)  # read once; these exact bytes are checked, saved and hashed
+            try: text = data.decode('utf-8')
+            except UnicodeDecodeError: raise Fail('report must be UTF-8 text')
+            if not text.strip(): raise Fail('nonempty report required')
+            if len(text) > MAX_REPORT_CHARS:
                 raise Fail('report longer than ' + str(MAX_REPORT_CHARS) + ' characters; iva post would refuse it')
-            if LOCAL_IMAGE.search(report.read_text()):
-                raise Fail('report links a local image; iva post refuses those without --allow-upload. Use https links or none')
+            if IMAGE.search(text):
+                raise Fail('report contains an image; reports are text only (links are fine)')
+            if WIDGET.search(text):
+                raise Fail('report contains a tg-widget block; Iva would send it as a separate message')
             eligible = {}
             for source, entry in batch['sources'].items():
                 if not isinstance(entry, dict): raise Fail('source entry must be an object: ' + source)
@@ -225,9 +248,13 @@ def execute(args):
             # Snapshot the validated report: retries send exactly these bytes.
             snapshot = run_dir / '.staged-report.md'
             fd, tmp = tempfile.mkstemp(dir=run_dir, prefix='.write-')
-            os.close(fd); shutil.copyfile(report, tmp); os.replace(tmp, snapshot)
+            try:
+                with os.fdopen(fd, 'wb') as f: f.write(data)
+                os.replace(tmp, snapshot)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
             durable(snapshot)
-            digest_sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+            digest_sha = hashlib.sha256(data).hexdigest()
             for entry in eligible.values(): durable(root / entry['archive'])
             busy = {s for p in d['pending'].values() for s in p['sources']}
             if busy & set(eligible): raise Fail('resolve older pending report first')
@@ -242,6 +269,14 @@ def execute(args):
             d = digest_of(state, root, name)
             if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
             batch = d['pending'][run_id]
+            receipt = root / 'committed' / name / (run_id + '.json')
+            if receipt.is_file():  # sent and recorded, but the crash came before the cursors moved
+                saved = read_json(receipt)
+                if saved.get('sha256') != batch.get('sha256') or saved.get('delivery', {}).get('exit') != 0:
+                    raise Fail('delivery receipt does not match this pending report; ask the owner')
+                apply(d, batch, run_id); atomic(path, state)
+                return {'delivered': run_id, 'digest': name, 'chat': batch['chat'], 'recovered_from_receipt': True,
+                        'sources': len(batch['sources'])}
             if batch.get('chat') != d['chat'] or batch.get('thread') != d['thread']:
                 raise Fail('destination of this report is no longer the configured one; drop it and re-run the digest')
             for source, entry in batch['sources'].items():
@@ -253,8 +288,11 @@ def execute(args):
             data = snap.read_bytes()
             if hashlib.sha256(data).hexdigest() != batch['sha256']:
                 raise Fail('staged report snapshot changed; drop this run')
-            if len(batch.get('attempts', [])) >= MAX_ATTEMPTS:
-                raise Fail(str(MAX_ATTEMPTS) + ' attempts failed; ask the owner to fix the cause or drop this run')
+            attempts = batch.get('attempts', [])
+            unknown = sum(1 for a in attempts if 'finished' not in a)
+            if len(attempts) >= MAX_ATTEMPTS and not args.owner_retry:
+                raise Fail(str(len(attempts)) + ' attempts made (' + str(unknown) + ' with unknown outcome, possibly sent); '
+                           'ask the owner: fix the cause and run deliver --owner-retry, or drop this run')
             # Record the attempt first: if we crash mid-send, the next run sees it and re-sends (a duplicate, never a loss).
             attempt = {'started': dt.datetime.now(dt.timezone.utc).isoformat()}
             batch.setdefault('attempts', []).append(attempt)
@@ -282,13 +320,9 @@ def execute(args):
             evidence = {'via': 'iva post', 'chat': batch['chat'], 'thread': batch['thread'],
                         'report': batch['report'], 'sha256': batch['sha256'], 'exit': 0,
                         'acknowledgement': 'Rich post sent to ' + batch['chat'], 'output': out, 'at': attempt['finished']}
-            for source, entry in batch['sources'].items():
-                d['sources'][source] = {
-                    'timestamp': entry['timestamp'], 'message_id': entry['message_id'],
-                    'report': batch['report'], 'archive': entry['archive'], 'run_id': run_id}
             history = private_dir(root / 'committed' / name)
-            atomic(history / (run_id + '.json'), dict(batch, delivery=evidence))
-            del d['pending'][run_id]
+            atomic(history / (run_id + '.json'), dict(batch, delivery=evidence))  # receipt first: see the recovery above
+            apply(d, batch, run_id)
             atomic(path, state)
             return {'delivered': run_id, 'digest': name, 'chat': batch['chat'], 'sources': len(batch['sources'])}
         if args.command == 'drop':
@@ -309,7 +343,6 @@ class Parser(argparse.ArgumentParser):
 
 def main():
     p = Parser()
-    p.add_argument('--state-dir', default=str(DEFAULT))
     sub = p.add_subparsers(dest='command', required=True, parser_class=Parser)
     sh = sub.add_parser('show'); sh.add_argument('--digest')
     b = sub.add_parser('begin')
@@ -318,6 +351,7 @@ def main():
     b.add_argument('sources', nargs='+')
     s = sub.add_parser('stage'); s.add_argument('--digest', required=True); s.add_argument('batch')
     dv = sub.add_parser('deliver'); dv.add_argument('--digest', required=True); dv.add_argument('run_id')
+    dv.add_argument('--owner-retry', action='store_true', help='one more attempt after the limit, only on the owner\'s word')
     dr = sub.add_parser('drop'); dr.add_argument('--digest', required=True); dr.add_argument('run_id')
     dr.add_argument('--reason', required=True)
     try:

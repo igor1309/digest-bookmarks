@@ -27,11 +27,26 @@ Cursors advance only on exit 0 together with its acknowledgement line `Rich post
 <chat>`; the command, exit code, output and hash are kept in `committed/<digest>/<run_id>.json`.
 Report content is never sent as a chat reply.
 
-A report that cannot be delivered never blocks the digest for good: after 3 failed attempts
-`deliver` stops retrying and the owner either fixes the cause or runs `drop`, which leaves the
-cursors, so the next run reads that interval again. Reports linking local images are refused
-at staging (`iva post` would refuse them), and reports left pending by older versions are
+The receipt in `committed/` is written before the cursors move. If Iva crashes between the
+two, the next `deliver` finds the receipt for the same hash and moves the cursors without
+sending again. An attempt interrupted before `iva post` returned (a crash or timeout) has an
+unknown outcome: the report may have been sent, and a retry may duplicate it. `deliver`
+counts such attempts in its error.
+
+A report that cannot be delivered never blocks the digest for good. After 3 attempts
+`deliver` refuses until the owner decides: fix the cause and run
+`deliver --owner-retry` (one more attempt), or `drop` the report, which leaves the cursors,
+so the next run reads that interval again. Reports left pending by older versions are
 dropped the same way.
+
+Reports are text only. Staging refuses images (Markdown or `<img>`) and Iva `tg-widget`
+blocks, which Iva would send as separate messages. So no media is fetched or uploaded for a
+report; links stay plain text.
+
+The state folder is always the owner's plugin data folder; there is no option to point the
+script at another folder or another `digests.json`. The report is read once, from a regular
+file (no symlink or special file) inside the run folder; those same bytes are checked, saved
+and hashed.
 
 The script reads no key itself, but what it runs does:
 
