@@ -11,11 +11,24 @@ from pathlib import Path
 import tempfile
 
 DEFAULT = Path(os.environ.get('ASSISTANT_DATA_DIR', 'data')) / 'plugin-data' / 'digest-bookmarks'
+SAFE = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_')
+SAFE_CHAT = SAFE | set('@:.')
 
-def stamp(value):
-    d = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+class Fail(Exception):
+    pass
+
+def safe_id(value, what, chars=SAFE):
+    if not isinstance(value, str) or not value or len(value) > 128 or any(c not in chars for c in value):
+        raise Fail('unsafe ' + what)
+    return value
+
+def stamp(value, what='timestamp'):
+    try:
+        d = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        raise Fail('invalid ISO ' + what + ': ' + str(value))
     if d.tzinfo is None:
-        raise ValueError('timezone required')
+        raise Fail('timezone required in ' + what)
     return d
 
 def atomic(path, obj):
@@ -31,109 +44,167 @@ def atomic(path, obj):
     finally:
         if os.path.exists(tmp): os.unlink(tmp)
 
+def private_dir(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
 @contextlib.contextmanager
 def locked(root):
-    root.mkdir(parents=True, exist_ok=True)
+    private_dir(root)
     with (root / '.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
-def read(path, default):
-    return json.loads(path.read_text()) if path.exists() else default
+def read_json(path, default=None):
+    if not path.exists():
+        if default is None: raise Fail('file not found: ' + str(path))
+        return default
+    try:
+        return json.loads(path.read_text())
+    except ValueError as e:
+        raise Fail('invalid JSON in ' + str(path) + ': ' + str(e))
+
+def load(root):
+    state = read_json(root / 'bookmarks.json', {'version': 2, 'digests': {}})
+    if state.get('version') == 1:  # 1.0.x: one unnamed digest, chat bound on next begin
+        state = {'version': 2, 'digests': {'default': {
+            'chat': None, 'sources': state.get('sources', {}), 'pending': state.get('pending', {})}}}
+    if state.get('version') != 2 or not isinstance(state.get('digests'), dict):
+        raise Fail('unknown state format')
+    return state
+
+def inside(path, folder):
+    try:
+        path.resolve().relative_to(folder.resolve()); return True
+    except ValueError:
+        return False
+
+def digest_of(state, name, chat=None, create=False):
+    d = state['digests'].get(name)
+    if d is None:
+        if not create: raise Fail('unknown digest: ' + name)
+        d = state['digests'][name] = {'chat': chat, 'sources': {}, 'pending': {}}
+    if chat is not None:
+        if d['chat'] is None: d['chat'] = chat
+        elif d['chat'] != chat:
+            raise Fail('digest ' + name + ' is bound to another chat; not authorized for ' + chat)
+    return d
 
 def execute(args):
     root = Path(args.state_dir)
     with locked(root):
         path = root / 'bookmarks.json'
-        state = read(path, {'version': 1, 'sources': {}, 'pending': {}})
+        state = load(root)
         if args.command == 'show':
-            return state
+            return state if not args.digest else digest_of(state, safe_id(args.digest, 'digest'))
+        name = safe_id(args.digest, 'digest')
         if args.command == 'begin':
+            chat = safe_id(args.chat, 'chat', SAFE_CHAT)
+            run_id = safe_id(args.run_id, 'run_id')
+            stamp(args.bootstrap, 'bootstrap')
+            for s in args.sources: safe_id(s, 'source', SAFE_CHAT)
+            d = digest_of(state, name, chat, create=True)
+            if run_id in d['pending']: raise Fail('run already pending')
             cutoff = dt.datetime.now(dt.timezone.utc).isoformat()
-            sources = {}
             for source in args.sources:
-                sources[source] = state['sources'].get(source, {
-                    'timestamp': args.bootstrap, 'message_id': None,
-                    'bootstrap': True})
-            state['sources'].update(sources)
+                d['sources'].setdefault(source, {
+                    'timestamp': args.bootstrap, 'message_id': None, 'bootstrap': True})
+            run_dir = private_dir(root / 'runs' / name / run_id)
             atomic(path, state)
-            return {'cutoff': cutoff, 'sources': sources,
-                    'pending': {k:v for k,v in state['pending'].items()
-                                if set(args.sources) & set(v['sources'])}}
+            # Every pending report of this digest, also those that advance no source.
+            return {'digest': name, 'chat': chat, 'cutoff': cutoff, 'run_dir': str(run_dir),
+                    'sources': {s: d['sources'][s] for s in args.sources},
+                    'pending': d['pending']}
         if args.command == 'stage':
-            batch = read(Path(args.batch), {})
-            run_id = batch['run_id']
-            if run_id in state['pending']: raise ValueError('run already pending')
-            cutoff = stamp(batch['cutoff'])
-            report = Path(batch['report'])
-            if not report.is_absolute() or not report.is_file() or not report.stat().st_size:
-                raise ValueError('durable nonempty absolute report required')
+            batch = read_json(Path(args.batch))
+            if not isinstance(batch, dict) or not isinstance(batch.get('sources'), dict):
+                raise Fail('batch must be an object with sources')
+            run_id = safe_id(batch.get('run_id'), 'run_id')
+            if batch.get('digest') != name: raise Fail('batch digest does not match --digest')
+            d = digest_of(state, name)
+            if batch.get('chat') != d['chat']: raise Fail('batch chat is not the chat bound to this digest')
+            if run_id in d['pending']: raise Fail('run already pending')
+            cutoff = stamp(batch.get('cutoff'), 'cutoff')
+            run_dir = root / 'runs' / name / run_id
+            report = Path(str(batch.get('report', '')))
+            if not report.is_absolute() or not inside(report, run_dir) or not report.is_file() or not report.stat().st_size:
+                raise Fail('durable nonempty report inside ' + str(run_dir) + ' required')
             eligible = {}
             for source, entry in batch['sources'].items():
+                if not isinstance(entry, dict): raise Fail('source entry must be an object: ' + source)
                 if entry.get('complete') is not True:
                     continue  # partial/error source never advances
-                archive = Path(entry['archive'])
-                if not archive.is_absolute() or not archive.is_file():
-                    raise ValueError('existing absolute archive required')
-                old = state['sources'].get(source)
+                archive = Path(str(entry.get('archive', '')))
+                if not archive.is_absolute() or not inside(archive, run_dir) or not archive.is_file():
+                    raise Fail('existing archive inside ' + str(run_dir) + ' required for ' + source)
+                old = d['sources'].get(source)
+                if old is None: raise Fail('source not begun: ' + source)
                 if entry.get('expected') != old:
-                    raise ValueError('stale cursor for ' + source)
+                    raise Fail('stale cursor for ' + source)
                 mid = entry.get('message_id')
                 if mid is None:  # no messages: keep cursor, not the wall-clock cutoff
                     continue
                 if not isinstance(mid, int) or isinstance(mid, bool) or mid <= 0:
-                    raise ValueError('positive message id required')
-                when = stamp(entry['timestamp'])
-                if when > cutoff: raise ValueError('item newer than frozen cutoff')
-                if old:
-                    if when < stamp(old['timestamp']): raise ValueError('timestamp regression')
-                    if old.get('message_id') is not None and mid <= old['message_id']:
-                        raise ValueError('message id must advance')
+                    raise Fail('positive message id required')
+                when = stamp(entry.get('timestamp'))
+                if when > cutoff: raise Fail('item newer than frozen cutoff')
+                if when < stamp(old['timestamp']): raise Fail('timestamp regression')
+                if old.get('message_id') is not None and mid <= old['message_id']:
+                    raise Fail('message id must advance')
                 eligible[source] = dict(entry)
-            busy = {s for p in state['pending'].values() for s in p['sources']}
-            if busy & set(eligible): raise ValueError('resolve older pending report first')
+            busy = {s for p in d['pending'].values() for s in p['sources']}
+            if busy & set(eligible): raise Fail('resolve older pending report first')
             # Keep even an empty batch: its report may still need recovery.
-            state['pending'][run_id] = {'report': str(report), 'cutoff': batch['cutoff'],
-                                        'sources': eligible}
+            d['pending'][run_id] = {'report': str(report), 'chat': d['chat'],
+                                    'cutoff': batch['cutoff'], 'sources': eligible}
             atomic(path, state)
-            return {'staged': run_id, 'sources': len(eligible)}
+            return {'staged': run_id, 'digest': name, 'sources': len(eligible)}
         if args.command == 'commit':
-            if not args.delivery_evidence.strip(): raise ValueError('delivery evidence required')
-            if args.run_id not in state['pending']: raise ValueError('unknown run_id: ' + args.run_id)
-            batch = state['pending'][args.run_id]
+            run_id = safe_id(args.run_id, 'run_id')
+            if not args.delivery_evidence.strip(): raise Fail('delivery evidence required')
+            d = digest_of(state, name)
+            if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
+            batch = d['pending'][run_id]
+            if args.delivered_chat != batch['chat']:
+                raise Fail('delivered chat does not match the chat of this report')
+            if args.delivered_report != batch['report']:
+                raise Fail('delivered report does not match the report of this run')
             for source, entry in batch['sources'].items():
-                if state['sources'].get(source) != entry.get('expected'):
-                    raise ValueError('stale pending cursor')
+                if d['sources'].get(source) != entry.get('expected'):
+                    raise Fail('stale pending cursor')
             for source, entry in batch['sources'].items():
-                state['sources'][source] = {
+                d['sources'][source] = {
                     'timestamp': entry['timestamp'], 'message_id': entry['message_id'],
                     'report': batch['report'], 'archive': entry['archive'],
-                    'run_id': args.run_id, 'delivery_evidence': args.delivery_evidence}
-            history = root / 'committed'
-            history.mkdir(exist_ok=True)
-            atomic(history / (args.run_id + '.json'), batch)
-            del state['pending'][args.run_id]
+                    'run_id': run_id, 'delivery_evidence': args.delivery_evidence}
+            history = private_dir(root / 'committed' / name)
+            atomic(history / (run_id + '.json'), dict(batch, delivery_evidence=args.delivery_evidence))
+            del d['pending'][run_id]
             atomic(path, state)
-            return {'committed': args.run_id, 'sources': len(batch['sources'])}
+            return {'committed': run_id, 'digest': name, 'sources': len(batch['sources'])}
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail(message)
 
 def main():
-    p = argparse.ArgumentParser()
+    p = Parser()
     p.add_argument('--state-dir', default=str(DEFAULT))
-    sub = p.add_subparsers(dest='command', required=True)
-    sub.add_parser('show')
-    b = sub.add_parser('begin'); b.add_argument('--bootstrap', required=True); b.add_argument('sources', nargs='+')
-    s = sub.add_parser('stage'); s.add_argument('batch')
-    c = sub.add_parser('commit'); c.add_argument('run_id'); c.add_argument('--delivery-evidence', required=True)
-    args = p.parse_args()
-    if args.command == 'begin': stamp(args.bootstrap)
-    if args.command in ('stage', 'commit'):
-        run_id = args.run_id if args.command == 'commit' else read(Path(args.batch), {})['run_id']
-        if not run_id or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for c in run_id):
-            p.error('unsafe run_id')
+    sub = p.add_subparsers(dest='command', required=True, parser_class=Parser)
+    sh = sub.add_parser('show'); sh.add_argument('--digest')
+    b = sub.add_parser('begin')
+    b.add_argument('--digest', required=True); b.add_argument('--chat', required=True)
+    b.add_argument('--run-id', required=True); b.add_argument('--bootstrap', required=True)
+    b.add_argument('sources', nargs='+')
+    s = sub.add_parser('stage'); s.add_argument('--digest', required=True); s.add_argument('batch')
+    c = sub.add_parser('commit'); c.add_argument('--digest', required=True); c.add_argument('run_id')
+    c.add_argument('--delivered-chat', required=True); c.add_argument('--delivered-report', required=True)
+    c.add_argument('--delivery-evidence', required=True)
     try:
-        result = execute(args)
-    except (ValueError, KeyError, TypeError, OSError) as e:
-        print(json.dumps({'error': str(e) if not isinstance(e, KeyError) else 'missing field: ' + str(e)}, ensure_ascii=False))
+        result = execute(p.parse_args())
+    except (Fail, OSError) as e:
+        print(json.dumps({'error': str(e)}, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

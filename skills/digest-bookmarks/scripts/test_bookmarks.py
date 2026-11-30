@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,39 +8,83 @@ from pathlib import Path
 script = Path(__file__).with_name('bookmarks.py')
 with tempfile.TemporaryDirectory() as d:
     root = Path(d)
-    def run(*args, ok=True):
-        p = subprocess.run([sys.executable, str(script), '--state-dir', str(root/'state'), *args], capture_output=True, text=True)
-        assert (p.returncode == 0) == ok, p.stderr
-        return json.loads(p.stdout) if ok else None
-    start = run('begin', '--bootstrap', '2026-10-20T00:00:00+03:00', 'tg:1', 'tg:2')
+    state = root / 'state'
+    def run(*args, ok=True, err=None):
+        p = subprocess.run([sys.executable, str(script), '--state-dir', str(state), *args], capture_output=True, text=True)
+        assert (p.returncode == 0) == ok, (args, p.stdout, p.stderr)
+        assert 'Traceback' not in p.stderr, p.stderr
+        out = json.loads(p.stdout)
+        if err: assert err in out['error'], out
+        return out
+    def begin(run_id, *sources, chat='tg:900', digest='ai'):
+        return run('begin', '--digest', digest, '--chat', chat, '--run-id', run_id,
+                   '--bootstrap', '2026-10-20T00:00:00+03:00', *sources)
+    def files(start):
+        rd = Path(start['run_dir'])
+        (rd/'report.md').write_text('A durable digest'); (rd/'archive.json').write_text('[]')
+        return rd
+    def stage(b, ok=True, err=None, digest='ai'):
+        (root/'batch.json').write_text(json.dumps(b)); return run('stage', '--digest', digest, str(root/'batch.json'), ok=ok, err=err)
+    def commit(run_id, report, chat='tg:900', ok=True, err=None):
+        return run('commit', '--digest', 'ai', run_id, '--delivered-chat', chat, '--delivered-report', report,
+                   '--delivery-evidence', 'test-only fixture', ok=ok, err=err)
+
+    start = begin('test1', 'tg:1', 'tg:2')
+    rd = files(start)
+    assert oct(os.stat(rd).st_mode & 0o777) == '0o700' and oct(os.stat(state).st_mode & 0o777) == '0o700'
     old = start['sources']['tg:1']
-    (root/'report.md').write_text('A durable digest')
-    (root/'archive.json').write_text('[]')
-    batch = {'run_id':'test1', 'cutoff':'2026-10-21T18:00:00+00:00', 'report':str(root/'report.md'), 'sources':{
-        'tg:1':{'expected':old,'complete':True,'timestamp':'2026-10-21T17:00:00+00:00','message_id':5,'archive':str(root/'archive.json')},
+    batch = {'run_id':'test1', 'digest':'ai', 'chat':'tg:900', 'cutoff':'2026-10-21T18:00:00+00:00', 'report':str(rd/'report.md'), 'sources':{
+        'tg:1':{'expected':old,'complete':True,'timestamp':'2026-10-21T17:00:00+00:00','message_id':5,'archive':str(rd/'archive.json')},
         'tg:2':{'complete':False}}}
-    def stage(b, ok=True):
-        (root/'batch.json').write_text(json.dumps(b)); return run('stage',str(root/'batch.json'),ok=ok)
     stage(batch)
-    s = run('show'); assert s['sources']['tg:1'] == old and 'test1' in s['pending']
-    stage(batch,ok=False)  # no duplicate pending
-    b = dict(batch,run_id='overlap'); stage(b,ok=False)
-    run('commit','test1','--delivery-evidence','test-only verified fixture')
-    s = run('show'); assert s['sources']['tg:1']['message_id'] == 5 and s['sources']['tg:2']['message_id'] is None
-    assert not s['pending']
-    b = dict(batch,run_id='stale'); stage(b,ok=False)
-    entry = dict(batch['sources']['tg:1'],expected=s['sources']['tg:1'],message_id=4)
-    stage(dict(batch,run_id='regression',sources={'tg:1':entry}),ok=False)
-    entry.update(message_id=6,timestamp='2026-10-22T17:00:00+00:00')
-    stage(dict(batch,run_id='future',sources={'tg:1':entry}),ok=False)
-    entry.update(message_id=6,timestamp='2026-10-21T17:00:00+00:00')
-    stage(dict(batch,run_id='same-second',sources={'tg:1':entry}))
-    run('commit','same-second','--delivery-evidence','test-only delivery fixture')
-    assert run('show')['sources']['tg:1']['message_id'] == 6
-    stage(dict(batch,run_id='missing-report',report=str(root/'missing')),ok=False)
-    b = dict(batch,run_id='empty',sources={'tg:2':{'expected':old,'complete':True,'archive':str(root/'archive.json'),'message_id':None}})
-    stage(b); run('commit','empty','--delivery-evidence','test-only fixture')
-    assert run('show')['sources']['tg:2'] == old
-    p = subprocess.run([sys.executable, str(script), '--state-dir', str(root/'state'), 'commit', 'nope', '--delivery-evidence', 'x'], capture_output=True, text=True)
-    assert p.returncode != 0 and 'Traceback' not in p.stderr and 'unknown run_id' in json.loads(p.stdout)['error'], (p.stdout, p.stderr)
-print('PASS: unknown run_id JSON error, bootstrap, pending recovery, commit, partial isolation, overlap, stale cursor, regression, same-second IDs, cutoff, missing report, empty source')
+    s = run('show', '--digest', 'ai'); assert s['sources']['tg:1'] == old and 'test1' in s['pending']
+    stage(batch, ok=False, err='already pending')
+    begin('overlap', 'tg:1'); stage(dict(batch, run_id='overlap'), ok=False, err='inside')
+    # chat binding: another chat may not replay or begin this digest
+    run('begin', '--digest', 'ai', '--chat', 'tg:666', '--run-id', 'x',
+        '--bootstrap', '2026-10-20T00:00:00+03:00', 'tg:1', ok=False, err='not authorized')
+    stage(dict(batch, run_id='overlap', chat='tg:666'), ok=False, err='chat')
+    # delivery evidence must match report and chat
+    commit('test1', str(rd/'report.md'), chat='tg:666', ok=False, err='chat')
+    commit('test1', str(rd/'other.md'), ok=False, err='report')
+    commit('nope', str(rd/'report.md'), ok=False, err='unknown run_id')
+    commit('test1', str(rd/'report.md'))
+    s = run('show', '--digest', 'ai'); assert s['sources']['tg:1']['message_id'] == 5 and s['sources']['tg:2']['message_id'] is None
+    assert not s['pending'] and (state/'committed'/'ai'/'test1.json').is_file()
+    # pending report with no eligible source is still returned by begin
+    rd2 = files(begin('empty', 'tg:2'))
+    stage(dict(batch, run_id='empty', report=str(rd2/'report.md'), sources={'tg:2':{'complete':False}}))
+    assert 'empty' in begin('next', 'tg:1')['pending']
+    commit('empty', str(rd2/'report.md'))
+    # stale, regression, future, same-second
+    rd3 = files(begin('r', 'tg:1'))
+    b = dict(batch, run_id='r', report=str(rd3/'report.md'))
+    b['sources'] = {'tg:1': dict(batch['sources']['tg:1'], archive=str(rd3/'archive.json'))}
+    stage(b, ok=False, err='stale')
+    entry = dict(b['sources']['tg:1'], expected=run('show','--digest','ai')['sources']['tg:1'], message_id=4)
+    stage(dict(b, sources={'tg:1':entry}), ok=False, err='advance')
+    entry.update(message_id=6, timestamp='2026-10-22T17:00:00+00:00')
+    stage(dict(b, sources={'tg:1':entry}), ok=False, err='cutoff')
+    entry.update(message_id=6, timestamp='2026-10-21T17:00:00+00:00')
+    stage(dict(b, sources={'tg:1':entry}))
+    commit('r', str(rd3/'report.md'))
+    assert run('show','--digest','ai')['sources']['tg:1']['message_id'] == 6
+    # missing report, report outside the run dir
+    rd4 = files(begin('m', 'tg:1'))
+    stage(dict(b, run_id='m', report=str(rd4/'missing')), ok=False, err='report')
+    (root/'outside.md').write_text('x'); stage(dict(b, run_id='m', report=str(root/'outside.md')), ok=False, err='inside')
+    # invalid input -> JSON error, never a traceback
+    run('begin','--digest','ai','--chat','tg:900','--run-id','z','--bootstrap','yesterday','tg:1', ok=False, err='bootstrap')
+    run('begin','--digest','ai','--chat','tg:900','--run-id','z','--bootstrap','2026-10-20T00:00:00','tg:1', ok=False, err='timezone')
+    run('begin','--digest','../x','--chat','tg:900','--run-id','z','--bootstrap','2026-10-20T00:00:00Z','tg:1', ok=False, err='unsafe')
+    (root/'batch.json').write_text('{not json'); run('stage','--digest','ai',str(root/'batch.json'), ok=False, err='invalid JSON')
+    stage([], ok=False, err='object'); stage(dict(b, run_id='../evil'), ok=False, err='unsafe')
+    stage(dict(b, run_id='m', report=str(rd4/'report.md'), cutoff='soon'), ok=False, err='cutoff')
+    run('stage','--digest','ai',str(root/'nope.json'), ok=False, err='not found')
+    run('frobnicate', ok=False)
+    # 1.0.x state migrates into digest "default"
+    v1 = root/'v1'; v1.mkdir(); (v1/'bookmarks.json').write_text(json.dumps({'version':1,'sources':{'tg:1':old},'pending':{}}))
+    p = subprocess.run([sys.executable, str(script), '--state-dir', str(v1), 'show', '--digest', 'default'], capture_output=True, text=True)
+    assert json.loads(p.stdout)['sources']['tg:1'] == old
+print('PASS: private run dirs, chat binding, delivery match, unknown run_id, pending replay without sources, '
+      'stale cursor, regression, cutoff, same-second IDs, report location, JSON errors, v1 migration')

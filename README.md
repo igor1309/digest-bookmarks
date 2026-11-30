@@ -1,23 +1,29 @@
 # digest-bookmarks
 
-An Iva plugin that keeps a persistent per-source cursor for recurring digests. A digest
-reads from where the last delivered digest stopped instead of a fixed calendar window,
-stages the finished report durably, and advances cursors only after delivery is confirmed.
-A missed or crashed run is resumed rather than skipped.
+An Iva plugin that keeps a persistent per-source cursor for recurring digests. Each digest
+has a name, the one chat it is delivered to, and a cursor per source. A run reads each source
+from where the last delivered digest stopped instead of a fixed calendar window, saves the
+finished report before delivery, and advances cursors only after delivery of that report to
+that chat is confirmed. A run that was missed or crashed is picked up by the next one.
 
 It ships one skill (`skills/digest-bookmarks/SKILL.md`) and one local script
 (`scripts/bookmarks.py`) with the commands `show`, `begin`, `stage` and `commit`. Every
-command prints JSON and returns a non-zero exit code on error. The batch format is in
-[skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks/scripts/README.md).
+command prints JSON; any error is `{"error": ...}` with a non-zero exit code. The batch format
+is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks/scripts/README.md).
 
 ## What it does not do
 
 It does not fetch sources, send messages or schedule runs: the agent does those with its own
-tools. The script checks mechanical invariants such as cursor staleness, monotonic IDs, the
-frozen cutoff, and an existing archive and report. It cannot prove semantic completeness,
-pagination exhaustion or real delivery; the skill tells the agent to verify delivery in
-Trace before `commit`. When delivery is uncertain, the result can be a duplicate digest,
-never a skipped interval.
+tools. The script checks mechanical invariants: the digest is bound to one chat, cursors are
+not stale, IDs only advance, nothing is newer than the frozen cutoff, the report and archives
+exist inside the run's private folder, and the delivery being committed names the same report
+and chat as the pending run. It cannot prove that a fetch was complete, that the analysis was
+right, or that the delivery evidence is real; the skill tells the agent to check delivery in
+Trace before `commit`.
+
+So it narrows, but does not remove, the ways a digest goes wrong. Messages can still be missed
+if the agent marks an incomplete fetch as complete. When delivery is uncertain, the report is
+delivered again, so the owner may get a duplicate.
 
 ## Requirements
 
@@ -30,16 +36,34 @@ never a skipped interval.
 iva plugin add igor1309/digest-bookmarks
 ```
 
-No setup. State lives in `$ASSISTANT_DATA_DIR/plugin-data/digest-bookmarks/`
-(fallback `data/plugin-data/digest-bookmarks/`): `bookmarks.json` and `committed/<run_id>.json`.
+No setup. The first `begin` of a digest binds it to the chat it names.
+
+## Data it keeps
+
+Everything is under `$ASSISTANT_DATA_DIR/plugin-data/digest-bookmarks/`
+(fallback `data/plugin-data/digest-bookmarks/`), created with mode 0700:
+
+- `bookmarks.json`: per digest, the bound chat, the cursors (timestamp and message id per
+  source) and the pending reports.
+- `runs/<digest>/<run_id>/`: the report and the archive of fetched source messages for each
+  run. These hold copies of the source content.
+- `committed/<digest>/<run_id>.json`: the record of each committed run with its delivery
+  evidence.
+
+Nothing is deleted automatically. To drop old runs, delete their folders under `runs/` and
+`committed/`; keep any run that is still pending in `bookmarks.json`.
 
 ## Remove
 
 ```bash
 iva plugin remove digest-bookmarks
+rm -rf data/plugin-data/digest-bookmarks   # also drops cursors, reports and archives
 ```
 
-To also drop the cursors, delete `data/plugin-data/digest-bookmarks/`.
+## Upgrade from 1.0.x
+
+1.0.x state has no digest names. It is read as the digest `default`, which is bound to a chat
+on its next `begin`.
 
 ## Test
 
