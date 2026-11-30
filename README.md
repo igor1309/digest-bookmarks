@@ -16,7 +16,7 @@ any error is `{"error": ...}` with a non-zero exit code.
 1. `begin` registers the sources, returns their cursors and freezes a cutoff for the run.
 2. The agent fetches each source after its cursor, up to the cutoff, and writes the digest.
 3. The agent delivers the digest the way the owner set up, with an Iva tool or command that
-   reports the result of the send. Delivery belongs to Iva, not to this plugin. A reply that
+   reports that the message was sent to that destination (a dry run confirms nothing). Delivery belongs to Iva, not to this plugin. A reply that
    carries the digest is not confirmed in the same turn, so the skill never commits there.
 4. Only after delivery succeeded, the agent runs `commit`. It checks the batch and moves the
    cursors to the newest message each source's digest covered.
@@ -62,9 +62,11 @@ point the script elsewhere.
 
 ## Remove
 
+Run from Iva's folder; `ASSISTANT_DATA_DIR` is Iva's data folder if it set one (the default is `data` there):
+
 ```bash
 iva plugin remove digest-bookmarks
-rm -rf data/plugin-data/digest-bookmarks   # drops the cursors
+rm -rf "${ASSISTANT_DATA_DIR:-data}/plugin-data/digest-bookmarks"   # drops the cursors
 ```
 
 ## Upgrade from 1.x or 2.x
