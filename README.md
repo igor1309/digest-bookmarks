@@ -7,7 +7,7 @@ finished report before delivery, and advances cursors only after delivery of tha
 that chat is confirmed. A run that was missed or crashed is picked up by the next one.
 
 It ships one skill (`skills/digest-bookmarks/SKILL.md`) and one local script
-(`scripts/bookmarks.py`) with the commands `show`, `begin`, `stage` and `commit`. Every
+(`scripts/bookmarks.py`) with the commands `show`, `begin`, `stage`, `commit` and `drop`. Every
 command prints JSON; any error is `{"error": ...}` with a non-zero exit code. The batch format
 is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks/scripts/README.md).
 
@@ -15,7 +15,7 @@ is in [skills/digest-bookmarks/scripts/README.md](skills/digest-bookmarks/script
 
 It does not fetch sources, send messages or schedule runs: the agent does those with its own
 tools. The script checks mechanical invariants: the digest and chat are listed by the owner, cursors are
-not stale, IDs only advance, nothing is newer than the frozen cutoff, the report and archives
+not stale, IDs only advance, each run is begun once and staged with the cutoff `begin` froze for it, nothing is newer than that cutoff, the report and archives
 exist inside the run's private folder, and the delivery being committed names the same report
 and chat as the pending run. It cannot prove that a fetch was complete, that the analysis was
 right, or that the delivery evidence is real; the skill tells the agent to check delivery in
@@ -46,7 +46,8 @@ The owner lists each digest and its chat in
 ```
 
 The script only reads this file. A digest or chat that is not listed is refused, and a
-report staged for a chat the owner has since removed is never committed.
+report staged for a chat the owner has since changed is never committed; `drop` discards it
+without moving cursors, so the next run reads that interval again for the new chat.
 
 ## Data it keeps
 
@@ -59,10 +60,11 @@ Everything is under `$ASSISTANT_DATA_DIR/plugin-data/digest-bookmarks/`
 - `runs/<digest>/<run_id>/`: the report and the archive of fetched source messages for each
   run. These hold copies of the source content.
 - `committed/<digest>/<run_id>.json`: the record of each committed run with its delivery
-  evidence.
+  evidence; `<run_id>.dropped.json` for a dropped one.
 
-Nothing is deleted automatically. To drop old runs, delete their folders under `runs/` and
-`committed/`; keep any run that is still pending in `bookmarks.json`.
+Nothing is deleted automatically. To free space, delete old report and archive files under
+`runs/`, but keep the run folders and `committed/` records: they mark run ids as used. Keep
+any run that is still pending in `bookmarks.json`.
 
 ## Remove
 
@@ -74,7 +76,7 @@ rm -rf data/plugin-data/digest-bookmarks   # also drops cursors, reports and arc
 ## Upgrade from 1.0.x
 
 1.0.x state has no digest names. It is read as the digest `default`; add `default` with its
-chat to `digests.json`.
+chat to `digests.json`. A report left pending by 1.0.x cannot be committed; `drop` it.
 
 ## Test
 

@@ -69,7 +69,8 @@ def load(root):
     state = read_json(root / 'bookmarks.json', {'version': 2, 'digests': {}})
     if state.get('version') == 1:  # 1.0.x: one unnamed digest; the owner configures 'default'
         state = {'version': 2, 'digests': {'default': {
-            'chat': None, 'sources': state.get('sources', {}), 'pending': state.get('pending', {})}}}
+            'chat': None, 'sources': state.get('sources', {}),
+            'pending': {k: dict(v, chat=None) for k, v in state.get('pending', {}).items()}}}}
     if state.get('version') != 2 or not isinstance(state.get('digests'), dict):
         raise Fail('unknown state format')
     return state
@@ -96,6 +97,7 @@ def digest_of(state, root, name, chat=None, create=False):
     if d is None:
         if not create: raise Fail('unknown digest: ' + name)
         d = state['digests'][name] = {'sources': {}, 'pending': {}}
+    d.setdefault('runs', {})
     d['chat'] = allowed
     return d
 
@@ -113,12 +115,17 @@ def execute(args):
             stamp(args.bootstrap, 'bootstrap')
             for s in args.sources: safe_id(s, 'source', SAFE_CHAT)
             d = digest_of(state, root, name, chat, create=True)
-            if run_id in d['pending']: raise Fail('run already pending')
+            run_dir = root / 'runs' / name / run_id
+            if run_id in d['runs'] or run_id in d['pending'] or run_dir.exists() \
+                    or (root / 'committed' / name / (run_id + '.json')).exists() \
+                    or (root / 'committed' / name / (run_id + '.dropped.json')).exists():
+                raise Fail('run_id already used: ' + run_id)
             cutoff = dt.datetime.now(dt.timezone.utc).isoformat()
             for source in args.sources:
                 d['sources'].setdefault(source, {
                     'timestamp': args.bootstrap, 'message_id': None, 'bootstrap': True})
-            run_dir = private_dir(root / 'runs' / name / run_id)
+            private_dir(run_dir)
+            d['runs'][run_id] = {'cutoff': cutoff}  # frozen; stage must use exactly this
             atomic(path, state)
             # Every pending report of this digest, also those that advance no source.
             return {'digest': name, 'chat': chat, 'cutoff': cutoff, 'run_dir': str(run_dir),
@@ -133,7 +140,10 @@ def execute(args):
             d = digest_of(state, root, name)
             if batch.get('chat') != d['chat']: raise Fail('batch chat is not the authorized chat of this digest')
             if run_id in d['pending']: raise Fail('run already pending')
+            if run_id not in d['runs']: raise Fail('run was not begun: ' + run_id)
             cutoff = stamp(batch.get('cutoff'), 'cutoff')
+            if batch['cutoff'] != d['runs'][run_id]['cutoff']:
+                raise Fail('cutoff differs from the one frozen by begin')
             run_dir = root / 'runs' / name / run_id
             report = Path(str(batch.get('report', '')))
             if not report.is_absolute() or not inside(report, run_dir) or not report.is_file() or not report.stat().st_size:
@@ -164,6 +174,7 @@ def execute(args):
             busy = {s for p in d['pending'].values() for s in p['sources']}
             if busy & set(eligible): raise Fail('resolve older pending report first')
             # Keep even an empty batch: its report may still need recovery.
+            del d['runs'][run_id]
             d['pending'][run_id] = {'report': str(report), 'chat': d['chat'],
                                     'cutoff': batch['cutoff'], 'sources': eligible}
             atomic(path, state)
@@ -174,8 +185,8 @@ def execute(args):
             d = digest_of(state, root, name)
             if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
             batch = d['pending'][run_id]
-            if batch['chat'] != d['chat']:
-                raise Fail('chat of this report is no longer authorized; deliver nothing, re-run the digest')
+            if batch.get('chat') != d['chat']:
+                raise Fail('chat of this report is no longer authorized; drop it and re-run the digest')
             if args.delivered_chat != batch['chat']:
                 raise Fail('delivered chat does not match the chat of this report')
             if args.delivered_report != batch['report']:
@@ -193,6 +204,17 @@ def execute(args):
             del d['pending'][run_id]
             atomic(path, state)
             return {'committed': run_id, 'digest': name, 'sources': len(batch['sources'])}
+        if args.command == 'drop':
+            # Discard a pending report without advancing any cursor: its interval is read again.
+            run_id = safe_id(args.run_id, 'run_id')
+            if not args.reason.strip(): raise Fail('reason required')
+            d = digest_of(state, root, name)
+            if run_id not in d['pending']: raise Fail('unknown run_id for digest ' + name + ': ' + run_id)
+            history = private_dir(root / 'committed' / name)
+            atomic(history / (run_id + '.dropped.json'), dict(d['pending'][run_id], dropped=args.reason))
+            del d['pending'][run_id]
+            atomic(path, state)
+            return {'dropped': run_id, 'digest': name}
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
@@ -211,10 +233,15 @@ def main():
     c = sub.add_parser('commit'); c.add_argument('--digest', required=True); c.add_argument('run_id')
     c.add_argument('--delivered-chat', required=True); c.add_argument('--delivered-report', required=True)
     c.add_argument('--delivery-evidence', required=True)
+    dr = sub.add_parser('drop'); dr.add_argument('--digest', required=True); dr.add_argument('run_id')
+    dr.add_argument('--reason', required=True)
     try:
         result = execute(p.parse_args())
-    except (Fail, OSError) as e:
+    except Fail as e:
         print(json.dumps({'error': str(e)}, ensure_ascii=False))
+        sys.exit(1)
+    except Exception as e:  # corrupt state or unexpected input: still a JSON error
+        print(json.dumps({'error': type(e).__name__ + ': ' + str(e)}, ensure_ascii=False))
         sys.exit(1)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
