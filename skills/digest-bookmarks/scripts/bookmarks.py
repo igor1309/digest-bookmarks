@@ -42,7 +42,9 @@ def private_dir(path):
     """Create the folder chain 0700, each new entry synced into its parent. Existing modes are kept."""
     for p in reversed([path, *path.parents]):
         if not p.exists():
-            p.mkdir(mode=0o700); os.chmod(p, 0o700); fsync_dir(p.parent)
+            try: p.mkdir(mode=0o700)
+            except FileExistsError: continue  # another invocation created it first; its mode is kept
+            os.chmod(p, 0o700); fsync_dir(p.parent)
 
 def save(state):
     fd, tmp = tempfile.mkstemp(dir=ROOT, prefix='.write-')

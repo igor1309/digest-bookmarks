@@ -15,8 +15,9 @@ any error is `{"error": ...}` with a non-zero exit code.
 
 1. `begin` registers the sources, returns their cursors and freezes a cutoff for the run.
 2. The agent fetches each source after its cursor, up to the cutoff, and writes the digest.
-3. The agent delivers the digest the way the owner set up, with Iva's own tools. Delivery
-   belongs to Iva, not to this plugin.
+3. The agent delivers the digest the way the owner set up, with an Iva tool or command that
+   reports the result of the send. Delivery belongs to Iva, not to this plugin. A reply that
+   carries the digest is not confirmed in the same turn, so the skill never commits there.
 4. Only after delivery succeeded, the agent runs `commit`. It checks the batch and moves the
    cursors to the newest message each source's digest covered.
 

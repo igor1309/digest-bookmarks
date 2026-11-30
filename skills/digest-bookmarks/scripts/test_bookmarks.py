@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory() as d:
     # an existing folder's mode is kept; a relative data dir still works
     own = root/'own'/'plugin-data'/'digest-bookmarks'; own.mkdir(parents=True); os.chmod(own, 0o755)
     begin('p1', 'tg:1', data='own'); assert oct(os.stat(own).st_mode & 0o777) == '0o755'
+    # concurrent first runs on an empty data folder: all succeed
+    procs = [subprocess.Popen([sys.executable, str(script), 'begin', '--digest', 'c' + str(i), '--run-id', 'x',
+             '--bootstrap', '2026-10-20T00:00:00Z', 'tg:1'], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+             env=dict(env, ASSISTANT_DATA_DIR=str(root/'race'))) for i in range(8)]
+    assert all(p.wait() == 0 for p in procs), [p.stdout.read() for p in procs]
     # corrupt state
     bad = root/'bad'/'plugin-data'/'digest-bookmarks'; bad.mkdir(parents=True)
     (bad/'bookmarks.json').write_text('{"version": 3, "digests": {"ai": {"sources": []}}}')
